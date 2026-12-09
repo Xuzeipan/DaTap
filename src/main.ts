@@ -400,12 +400,18 @@ async function applyPet(id: string) {
     next = await fetchPet(id);
   } catch (e) {
     console.error(`load pet "${id}" failed`, e);
-    if (id === BUILTIN_DEFAULT) return;
+    if (id === BUILTIN_DEFAULT) {
+      hint.textContent = `内置宠物加载失败：${String(e)}`;
+      hint.hidden = false;
+      return;
+    }
     id = BUILTIN_DEFAULT;
     try {
       next = await fetchPet(id);
     } catch (e2) {
       console.error('builtin pet failed', e2);
+      hint.textContent = `内置宠物加载失败：${String(e2)}`;
+      hint.hidden = false;
       return;
     }
   }
