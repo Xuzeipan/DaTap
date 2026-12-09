@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DaTap</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="drag" data-tauri-drag-region>
+      <div id="stage"></div>
+      <div id="desk-rig" hidden>
+        <img id="desk-idle" class="desk-layer on" draggable="false" alt="" />
+        <img id="desk-tap-left" class="desk-layer" draggable="false" alt="" />
+        <img id="desk-tap-right" class="desk-layer" draggable="false" alt="" />
+        <img id="desk-mouse-left" class="desk-layer" draggable="false" alt="" />
+        <img id="desk-mouse-right" class="desk-layer" draggable="false" alt="" />
+        <img id="desk-sleep" class="desk-layer" draggable="false" alt="" />
+        <!-- 3D 键盘实体键帽背光高亮层（未按键时完全透明，保持 100% 原生 3D 渲染） -->
+        <svg id="desk-svg" class="desk-layer on" viewBox="0 0 420 315" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <filter id="keyGlow" x="-40%" y="-40%" width="180%" height="180%">
+              <feGaussianBlur stdDeviation="1.6" result="blur" />
+              <feMerge>
+                <feMergeNode in="blur" />
+                <feMergeNode in="SourceGraphic" />
+              </feMerge>
+            </filter>
+          </defs>
+          <g id="kb-layer"></g>
+        </svg>
+      </div>
+    </div>
+    <div id="hint" hidden></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

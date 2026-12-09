@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DaTap · 创建宠物向导</title>
+    <link rel="stylesheet" href="/src/wizard.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="dot"></span>
+          <h1>创建宠物向导</h1>
+        </div>
+        <button id="perm-badge" class="perm-badge" type="button" hidden></button>
+      </header>
+
+      <main class="content">
+        <!-- Step 1 -->
+        <section class="card">
+          <div class="card-head">
+            <span class="step-num">1</span>
+            <div>
+              <h2>生成 3×2 生图提示词</h2>
+              <p class="sub">填好角色和风格，一键复制给任意生图模型（比例选 3:2 或 16:9）</p>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <label class="field">
+              <span>宠物 ID（文件夹名）</span>
+              <input id="pet-id" type="text" value="my-pet" placeholder="例如 orange-cat" />
+            </label>
+            <label class="field">
+              <span>显示名称</span>
+              <input id="pet-name" type="text" value="My 3D Pet" placeholder="例如 橘猫桌面" />
+            </label>
+          </div>
+
+          <label class="field">
+            <span>角色描述（支持英文或中文）</span>
+            <input
+              id="char-desc"
+              type="text"
+              value="orange tabby cat with tiny rounded ears and rosy cheeks"
+              placeholder="例如 cute shiba inu / fluffy white bunny"
+            />
+          </label>
+
+          <div class="row-between">
+            <div class="chips" id="style-chips">
+              <button type="button" class="chip active" data-style="3D clay / blind-box vinyl toy style, velvety matte texture, warm studio rim lighting">3D 盲盒粘土</button>
+              <button type="button" class="chip" data-style="cute chibi sticker style, flat colors, thick clean outline">Q 版扁平贴纸</button>
+              <button type="button" class="chip" data-style="retro pixel art, 64x64 sprite style, crisp edges, limited palette">复古像素风</button>
+              <button type="button" class="chip" data-style="soft watercolor storybook illustration style, gentle shading">水彩绘本</button>
+            </div>
+            <div class="bg-toggle">
+              <span>抠图底色</span>
+              <button type="button" class="bg-btn active" data-bg="green">纯绿 #00FF00</button>
+              <button type="button" class="bg-btn" data-bg="magenta">纯品红 #FF00FF</button>
+            </div>
+          </div>
+
+          <div class="prompt-wrap">
+            <textarea id="prompt-out" rows="5" readonly></textarea>
+            <button id="copy-prompt" class="btn secondary" type="button">复制提示词</button>
+          </div>
+        </section>
+
+        <!-- Step 2 -->
+        <section class="card">
+          <div class="card-head">
+            <span class="step-num">2</span>
+            <div>
+              <h2>导入 3×2 精灵图 · 自动切图与抠图</h2>
+              <p class="sub">自动切分为 6 个姿态（待机 / 左敲 / 右敲 / 鼠标左 / 鼠标右 / 睡觉）并去绿幕</p>
+            </div>
+          </div>
+
+          <div id="drop-zone" class="drop-zone">
+            <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+            <p class="drop-title">点击选择或拖入 3×2 精灵图</p>
+            <p class="drop-sub">支持 PNG / JPG / WebP，纯本地浏览器处理，不上传云端</p>
+          </div>
+
+          <div id="controls" class="controls" hidden>
+            <label class="slider-field">
+              <span>抠图强度 <strong id="thresh-val">24</strong></span>
+              <input id="thresh" type="range" min="8" max="60" value="24" />
+            </label>
+            <label class="slider-field">
+              <span>边缘柔化 <strong id="soft-val">60</strong></span>
+              <input id="soft" type="range" min="20" max="120" value="60" />
+            </label>
+            <label class="slider-field">
+              <span>去溢色 <strong id="spill-val">92%</strong></span>
+              <input id="spill" type="range" min="0" max="100" value="92" />
+            </label>
+          </div>
+
+          <div id="preview-grid" class="preview-grid" hidden></div>
+        </section>
+
+        <!-- Step 3 -->
+        <section class="card footer-card">
+          <div id="status-msg" class="status-msg">请先导入一张 3×2 精灵图</div>
+          <button id="save-btn" class="btn primary" type="button" disabled>保存并切换为当前宠物</button>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/src/wizard.ts"></script>
+  </body>
+</html>

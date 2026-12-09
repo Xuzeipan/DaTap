@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "wizard",
+  "description": "pet creation wizard window",
+  "windows": ["wizard"],
+  "permissions": ["core:default"]
+}

@@ -1,0 +1,95 @@
+html, body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#drag {
+  position: fixed;
+  inset: 0;
+}
+
+/* 经典姿态包舞台 */
+#stage {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transition: transform 0.12s ease-out;
+  will-change: transform;
+}
+
+#stage img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: none;
+  pointer-events: none;
+  -webkit-user-drag: none;
+}
+
+#stage img.on {
+  display: block;
+}
+
+/* 3D 一体式俯视桌面舞台 */
+#desk-rig {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+#desk-rig[hidden] {
+  display: none;
+}
+
+.desk-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: none;
+  pointer-events: none;
+  -webkit-user-drag: none;
+}
+
+.desk-layer.on {
+  display: block;
+}
+
+/* 3D 键帽背光高亮（平时完全透明，按下时亮起暖橙背光与轻微压感） */
+.key-glow {
+  fill: rgba(255, 134, 96, 0);
+  stroke: rgba(255, 195, 160, 0);
+  stroke-width: 0.7;
+  transition: fill 0.05s ease-out, stroke 0.05s ease-out, transform 0.04s ease-out;
+}
+
+.key-glow.down {
+  fill: rgba(255, 126, 88, 0.76);
+  stroke: rgba(255, 224, 200, 0.92);
+  filter: url(#keyGlow);
+  transform: translateY(1px);
+}
+
+#hint {
+  position: fixed;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+  font: 12px/1.4 system-ui, sans-serif;
+  pointer-events: none;
+}
+
+#hint[hidden] {
+  display: none;
+}

@@ -1,0 +1,14 @@
+{
+  "name": "DaTap 3D Desk",
+  "mode": "desk",
+  "desk": {
+    "body": "desk_idle.png",
+    "tapLeft": "desk_tap_left.png",
+    "tapRight": "desk_tap_right.png",
+    "mouseLeft": "desk_mouse_left.png",
+    "mouseRight": "desk_mouse_right.png",
+    "sleep": "desk_sleep.png"
+  },
+  "keyHoldMs": 110,
+  "idleToSleepSec": 60
+}
