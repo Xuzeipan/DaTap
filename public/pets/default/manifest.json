@@ -9,6 +9,11 @@
     "mouseRight": "desk_mouse_right.png",
     "sleep": "desk_sleep.png"
   },
+  "keyboard": {
+    "esc": [348, 191],
+    "backspace": [221, 217],
+    "lctrl": [320, 162]
+  },
   "keyHoldMs": 110,
   "idleToSleepSec": 60
 }

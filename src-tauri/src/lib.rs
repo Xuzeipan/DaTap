@@ -104,9 +104,17 @@ struct Manifest {
     mode: Option<String>,
     states: Option<States>,
     desk: Option<DeskAssets>,
+    keyboard: Option<KeyboardQuad>,
     mouse: Option<MouseCfg>,
     key_hold_ms: Option<u32>,
     idle_to_sleep_sec: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeyboardQuad {
+    esc: [f64; 2],
+    backspace: [f64; 2],
+    lctrl: [f64; 2],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -350,12 +358,13 @@ fn start_input_listener(app: AppHandle) {
 
     // 钩子线程：回调里只做判断和投递，不做序列化、不碰 WebView
     std::thread::spawn(move || {
-        let mut down: Vec<Key> = Vec::new();
+        // 记录当前按下的键及其时间戳；超过 3 秒未收到松开事件则自动过期，避免漏发 KeyRelease 导致卡键
+        let mut down: Vec<(Key, Instant)> = Vec::new();
         let result = listen(move |event| {
+            let now = Instant::now();
             if let EventType::KeyRelease(k) = event.event_type {
-                let existed = down.contains(&k);
-                down.retain(|d| *d != k);
-                if existed && LISTENING.load(Ordering::Relaxed) && !HIDDEN.load(Ordering::Relaxed) {
+                down.retain(|(d, _)| *d != k);
+                if LISTENING.load(Ordering::Relaxed) && !HIDDEN.load(Ordering::Relaxed) {
                     let _ = tx.send(Input::KeyUp(key_id(k)));
                 }
                 return;
@@ -365,11 +374,20 @@ fn start_input_listener(app: AppHandle) {
             }
             match event.event_type {
                 EventType::KeyPress(k) => {
-                    if !down.contains(&k) {
-                        if down.len() >= 16 {
-                            down.clear();
+                    down.retain(|(d, t)| {
+                        let keep = now.duration_since(*t) < Duration::from_secs(3);
+                        if !keep {
+                            let _ = tx.send(Input::KeyUp(key_id(*d)));
                         }
-                        down.push(k);
+                        keep
+                    });
+                    if !down.iter().any(|(d, _)| *d == k) {
+                        if down.len() >= 16 {
+                            for (d, _) in down.drain(..) {
+                                let _ = tx.send(Input::KeyUp(key_id(d)));
+                            }
+                        }
+                        down.push((k, now));
                         let _ = tx.send(Input::KeyDown(key_id(k)));
                     }
                 }

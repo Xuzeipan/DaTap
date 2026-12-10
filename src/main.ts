@@ -11,11 +11,17 @@ type DeskAssets = {
   mouseRight?: string | null;
   sleep?: string | null;
 };
+type KeyboardQuad = {
+  esc: [number, number];
+  backspace: [number, number];
+  lctrl: [number, number];
+};
 type Manifest = {
   name?: string | null;
   mode?: 'desk' | 'classic' | string | null;
   states?: States | null;
   desk?: DeskAssets | null;
+  keyboard?: KeyboardQuad | null;
   mouse?: { maxOffsetPx?: number | null; maxTiltDeg?: number | null } | null;
   keyHoldMs?: number | null;
   idleToSleepSec?: number | null;
@@ -142,18 +148,6 @@ function hitTest(gx: number, gy: number) {
   void setIgnore(!hit);
 }
 
-// 3D 键盘键帽表面仿射矩阵（面向猫咪旋转 180°：空格靠猫咪，Esc/数字行靠屏幕前侧）
-// (0,0 Esc) -> (348, 191), (140,0 Backspace) -> (221, 217)
-// (0,52 LCtrl) -> (320, 162), (140,52 RCtrl) -> (193, 188)
-const KB_MATRIX = {
-  a: -127 / 140,
-  b: 26 / 140,
-  c: -28 / 52,
-  d: -29 / 52,
-  e: 348,
-  f: 191,
-};
-
 type KeySpec = { id: string; w?: number; side: 'left' | 'right' };
 // 旋转 180° 后：猫咪左手侧 Q/A/Z 在画面偏右，右手侧 P/L/Enter 在画面偏左
 const KB_ROWS: KeySpec[][] = [
@@ -231,6 +225,7 @@ const KB_ROWS: KeySpec[][] = [
 
 const keyEls = new Map<string, SVGRectElement>();
 const keySides = new Map<string, 'left' | 'right'>();
+const keyReleaseTimers = new Map<string, number>();
 const pressedKeys = new Set<string>();
 let deskCurEl: HTMLImageElement = deskIdleEl;
 let deskTapTimer = 0;
@@ -247,14 +242,35 @@ function svgEl<K extends keyof SVGElementTagNameMap>(
   return el;
 }
 
-function buildBacklitKeyboard() {
+function clearPressedKeys() {
+  keyReleaseTimers.forEach((t) => clearTimeout(t));
+  keyReleaseTimers.clear();
+  pressedKeys.forEach((c) => keyEls.get(c)?.classList.remove('down'));
+  pressedKeys.clear();
+}
+
+function buildBacklitKeyboard(quad?: KeyboardQuad | null) {
+  clearPressedKeys();
   kbLayer.replaceChildren();
   keyEls.clear();
   keySides.clear();
 
-  const { a, b, c, d, e, f } = KB_MATRIX;
+  // 始终保留左右键区映射，即使不显示背光色块也能正确切换左右敲键姿态
+  for (const row of KB_ROWS) {
+    for (const key of row) keySides.set(key.id, key.side);
+  }
+  if (!quad) return;
+
+  const [ex, ey] = quad.esc;
+  const [bx, by] = quad.backspace;
+  const [cx0, cy0] = quad.lctrl;
+  const a = (bx - ex) / 140;
+  const b = (by - ey) / 140;
+  const c = (cx0 - ex) / 52;
+  const d = (cy0 - ey) / 52;
+
   const root = svgEl('g', {
-    transform: `matrix(${a.toFixed(4)} ${b.toFixed(4)} ${c.toFixed(4)} ${d.toFixed(4)} ${e} ${f})`,
+    transform: `matrix(${a.toFixed(4)} ${b.toFixed(4)} ${c.toFixed(4)} ${d.toFixed(4)} ${ex.toFixed(2)} ${ey.toFixed(2)})`,
   });
 
   const gap = 1.6;
@@ -278,7 +294,6 @@ function buildBacklitKeyboard() {
       });
       root.appendChild(rect);
       keyEls.set(key.id, rect);
-      keySides.set(key.id, key.side);
       cx += kw + gap;
     }
   });
@@ -442,7 +457,7 @@ async function applyPet(id: string) {
     deskSleepEl.src = d.sleep ? pet.images[d.sleep] : pet.images[d.body];
     await deskIdleEl.decode().catch(() => {});
     showDeskPose(deskIdleEl);
-    if (keyEls.size === 0) buildBacklitKeyboard();
+    buildBacklitKeyboard(pet.manifest.keyboard);
   } else if (pet.manifest.states) {
     deskRig.hidden = true;
     stage.hidden = false;
@@ -488,6 +503,16 @@ function restPose() {
   }
 }
 
+function releaseKeyVisual(code: string) {
+  const t = keyReleaseTimers.get(code);
+  if (t !== undefined) {
+    clearTimeout(t);
+    keyReleaseTimers.delete(code);
+  }
+  keyEls.get(code)?.classList.remove('down');
+  pressedKeys.delete(code);
+}
+
 // ---------- 事件处理 ----------
 function onKeyDown(code: string) {
   if (!pet || !following) return;
@@ -498,6 +523,14 @@ function onKeyDown(code: string) {
     const keyEl = keyEls.get(code);
     if (keyEl) keyEl.classList.add('down');
     pressedKeys.add(code);
+
+    // 单键防卡死兜底：若系统快捷键/切窗导致漏发 KeyUp，600ms 后自动熄灭该键背光
+    const prevTimer = keyReleaseTimers.get(code);
+    if (prevTimer !== undefined) clearTimeout(prevTimer);
+    keyReleaseTimers.set(
+      code,
+      window.setTimeout(() => releaseKeyVisual(code), 600)
+    );
 
     const side = keySides.get(code);
     if (side === 'left') {
@@ -511,7 +544,7 @@ function onKeyDown(code: string) {
 
     clearTimeout(deskTapTimer);
     deskTapTimer = window.setTimeout(() => {
-      if (pressedKeys.size === 0) restDeskPose();
+      restDeskPose();
     }, pet.manifest.keyHoldMs ?? 110);
     return;
   }
@@ -527,10 +560,7 @@ function onKeyDown(code: string) {
 
 function onKeyUp(code: string) {
   if (!isDeskMode) return;
-  const keyEl = keyEls.get(code);
-  if (keyEl) keyEl.classList.remove('down');
-  pressedKeys.delete(code);
-
+  releaseKeyVisual(code);
   if (pressedKeys.size === 0) {
     restDeskPose();
   }
@@ -554,7 +584,7 @@ function onMouse(payload: MousePayload) {
     lastY = payload.y;
 
     const hold = pet.manifest.keyHoldMs ?? 110;
-    if (pressedKeys.size === 0 && performance.now() - lastKeyAt > hold && deskMouseDir) {
+    if (performance.now() - lastKeyAt > hold && deskMouseDir) {
       showDeskPose(deskMouseDir === 'left' ? deskMouseLeftEl : deskMouseRightEl);
     }
 
@@ -562,7 +592,7 @@ function onMouse(payload: MousePayload) {
     deskMouseTimer = window.setTimeout(() => {
       deskMouseDir = null;
       lastX = lastY = null;
-      if (pressedKeys.size === 0 && performance.now() - lastKeyAt > hold) {
+      if (performance.now() - lastKeyAt > hold) {
         showDeskPose(deskIdleEl);
       }
     }, 350);
@@ -598,14 +628,15 @@ function onMouse(payload: MousePayload) {
 function onMouseBtn(payload: MouseBtnPayload) {
   if (!pet || !following || !isDeskMode || !payload.down) return;
   touch();
-  if (pressedKeys.size === 0) {
+  const hold = pet.manifest.keyHoldMs ?? 110;
+  if (performance.now() - lastKeyAt > hold) {
     const dir = payload.button === 'right' ? 'right' : 'left';
     deskMouseDir = dir;
     showDeskPose(dir === 'left' ? deskMouseLeftEl : deskMouseRightEl);
     clearTimeout(deskMouseTimer);
     deskMouseTimer = window.setTimeout(() => {
       deskMouseDir = null;
-      if (pressedKeys.size === 0) showDeskPose(deskIdleEl);
+      if (performance.now() - lastKeyAt > hold) showDeskPose(deskIdleEl);
     }, 220);
   }
 }
@@ -623,8 +654,7 @@ function setFollowing(on: boolean) {
   lastX = lastY = null;
   setOffset(0, 0, 0);
   if (isDeskMode) {
-    pressedKeys.forEach((c) => keyEls.get(c)?.classList.remove('down'));
-    pressedKeys.clear();
+    clearPressedKeys();
     showDeskPose(deskIdleEl);
   } else if (pet?.manifest.states) {
     show(pet.manifest.states.idle);

@@ -348,6 +348,112 @@ textarea:focus {
   border-top: 1px solid var(--border);
 }
 
+.kb-cal-box {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.kb-cal-box[hidden] {
+  display: none;
+}
+
+.kb-cal-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.kb-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.kb-toggle input {
+  accent-color: var(--accent);
+}
+
+.kb-cal-stage {
+  position: relative;
+  width: 100%;
+  max-width: 420px;
+  aspect-ratio: 4 / 3;
+  margin: 0 auto;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background-image:
+    linear-gradient(45deg, #252834 25%, transparent 25%),
+    linear-gradient(-45deg, #252834 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #252834 75%),
+    linear-gradient(-45deg, transparent 75%, #252834 75%);
+  background-size: 14px 14px;
+  background-position: 0 0, 0 7px, 7px -7px, -7px 0;
+  user-select: none;
+  touch-action: none;
+}
+
+.kb-cal-stage[hidden] {
+  display: none;
+}
+
+.kb-cal-stage img,
+.kb-cal-stage svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.kb-cal-stage img {
+  pointer-events: none;
+}
+
+.cal-poly {
+  fill: rgba(255, 134, 100, 0.24);
+  stroke: #ff8664;
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+}
+
+.cal-grid-line {
+  stroke: rgba(255, 200, 175, 0.55);
+  stroke-width: 0.8;
+  pointer-events: none;
+}
+
+.cal-handle {
+  cursor: grab;
+}
+
+.cal-handle:active {
+  cursor: grabbing;
+}
+
+.cal-handle circle {
+  fill: #ff8664;
+  stroke: #ffffff;
+  stroke-width: 2;
+}
+
+.cal-handle text {
+  fill: #ffffff;
+  font: 600 10px system-ui, sans-serif;
+  text-anchor: middle;
+  paint-order: stroke;
+  stroke: rgba(20, 21, 26, 0.85);
+  stroke-width: 3px;
+  pointer-events: none;
+}
+
 .footer-card {
   display: flex;
   align-items: center;
