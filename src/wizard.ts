@@ -1,4 +1,26 @@
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { listen } from '@tauri-apps/api/event';
+
+let dirty = false;
+let editRevision = 0;
+function markDirty() { dirty = true; editRevision += 1; }
+let saving = false;
+let closePending = false;
+document.addEventListener('input', markDirty);
+document.addEventListener('change', markDirty);
+document.addEventListener('pointerdown', (event) => {
+  if ((event.target as Element).closest('.cal-handle, .style-card, [data-style]')) markDirty();
+});
+void getCurrentWindow().onCloseRequested(async (event) => {
+  event.preventDefault();
+  if (saving || closePending) return;
+  closePending = true;
+  try {
+    if (!dirty || await invoke<boolean>('confirm_wizard_close')) await getCurrentWindow().destroy();
+  } finally { closePending = false; }
+});
+void listen('wizard-exit-blocked', () => setStatus('请先保存作品并关闭向导，再从托盘退出。', 'err'));
 
 type BgMode = 'green' | 'magenta';
 
@@ -286,10 +308,12 @@ function processSheet() {
 }
 
 function handleFile(file: File) {
+  markDirty();
   const reader = new FileReader();
   reader.onload = () => {
     const img = new Image();
     img.onload = () => {
+      markDirty();
       sourceImg = img;
       processSheet();
     };
@@ -380,12 +404,15 @@ kbCalSvg.addEventListener('pointercancel', () => {
 });
 
 saveBtn.addEventListener('click', async () => {
+  if (saving) return;
   const id = petIdInput.value.trim();
   const name = petNameInput.value.trim() || id;
   if (!id || id.startsWith('.') || id.startsWith('__') || /[\\/:]/.test(id)) {
     setStatus('宠物 ID 非法：不能包含 / \\ : 且不能以 . 或 __ 开头', 'err');
     return;
   }
+  const savedRevision = editRevision;
+  saving = true;
   saveBtn.disabled = true;
   setStatus('正在保存宠物包并切换…');
   try {
@@ -415,10 +442,12 @@ saveBtn.addEventListener('click', async () => {
       },
       images: processedImages,
     });
+    dirty = editRevision !== savedRevision;
     setStatus(`已保存「${name}」并切换为当前桌面宠物！`, 'ok');
   } catch (e) {
     setStatus(`保存失败：${String(e)}`, 'err');
   } finally {
+    saving = false;
     saveBtn.disabled = false;
   }
 });

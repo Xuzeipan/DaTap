@@ -10,6 +10,7 @@ export default defineConfig(async () => ({
       input: {
         main: resolve(__dirname, "index.html"),
         wizard: resolve(__dirname, "wizard.html"),
+        updates: resolve(__dirname, "updates.html"),
       },
     },
   },

@@ -2,6 +2,15 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "wizard",
   "description": "pet creation wizard window",
-  "windows": ["wizard"],
-  "permissions": ["core:default"]
+  "windows": [
+    "wizard"
+  ],
+  "permissions": [
+    "core:default",
+    "allow-save-pet-pack",
+    "allow-check-input-permission",
+    "allow-open-input-settings",
+    "allow-confirm-wizard-close",
+    "core:window:allow-destroy"
+  ]
 }
