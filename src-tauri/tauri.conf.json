@@ -42,6 +42,24 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "createUpdaterArtifacts": true,
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "requireSignedVersion": true,
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg4NUNGMTVBMUI3OEZEQzIKUldUQy9YZ2JXdkZjaUducWpobldRNWU3SW9KYUFkMUJZOGY0QUswbXozLzV3VUs5WGVWN2wzeUUK",
+      "endpoints": [
+        "https://datap-updates.cn-nb2.rains3.com/stable/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

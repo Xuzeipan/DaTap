@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>关于 DaTap · 软件更新</title></head>
+<body>
+<main>
+  <header><img src="/pets/default/desk_idle.png" alt="" id="pet-icon"><div><h1>DaTap</h1><p>跟随你的影子桌面宠物</p></div></header>
+  <dl><div><dt>当前版本</dt><dd id="current">读取中</dd></div><div><dt>最新版本</dt><dd id="latest">尚未检查</dd></div></dl>
+  <section aria-labelledby="status"><h2 id="status" role="status" aria-live="polite">准备检查更新</h2><p id="error" role="alert" hidden></p><progress id="progress" aria-label="更新下载进度" hidden></progress><p id="size" hidden></p></section>
+  <section class="notes"><h2>更新说明</h2><p id="notes">检查后会在这里显示新版本的变化。</p></section>
+  <footer><p>下载完成后由你确认安装。请先保存并关闭宠物向导。</p><div class="actions"><button id="check">检查更新</button><button id="action" hidden>下载更新</button></div></footer>
+</main>
+<script type="module" src="/src/updates.ts"></script>
+</body></html>

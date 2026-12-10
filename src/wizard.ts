@@ -1,4 +1,26 @@
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { listen } from '@tauri-apps/api/event';
+
+let dirty = false;
+let editRevision = 0;
+function markDirty() { dirty = true; editRevision += 1; }
+let saving = false;
+let closePending = false;
+document.addEventListener('input', markDirty);
+document.addEventListener('change', markDirty);
+document.addEventListener('pointerdown', (event) => {
+  if ((event.target as Element).closest('.cal-handle, .style-card, [data-style]')) markDirty();
+});
+void getCurrentWindow().onCloseRequested(async (event) => {
+  event.preventDefault();
+  if (saving || closePending) return;
+  closePending = true;
+  try {
+    if (!dirty || await invoke<boolean>('confirm_wizard_close')) await getCurrentWindow().destroy();
+  } finally { closePending = false; }
+});
+void listen('wizard-exit-blocked', () => setStatus('请先保存作品并关闭向导，再从托盘退出。', 'err'));
 
 type BgMode = 'green' | 'magenta';
 
@@ -31,6 +53,59 @@ const spillVal = document.getElementById('spill-val')!;
 
 const statusMsg = document.getElementById('status-msg')!;
 const saveBtn = document.getElementById('save-btn') as HTMLButtonElement;
+
+const kbCalBox = document.getElementById('kb-cal-box')!;
+const kbEnableInput = document.getElementById('kb-enable') as HTMLInputElement;
+const kbCalStage = document.getElementById('kb-cal-stage')!;
+const kbCalImg = document.getElementById('kb-cal-img') as HTMLImageElement;
+const kbCalSvg = document.getElementById('kb-cal-svg') as unknown as SVGSVGElement;
+const kbCalPoly = document.getElementById('kb-cal-poly') as unknown as SVGPolygonElement;
+const kbCalGrid = document.getElementById('kb-cal-grid') as unknown as SVGGElement;
+
+type PtKey = 'esc' | 'backspace' | 'lctrl';
+const kbPts: Record<PtKey, [number, number]> = {
+  esc: [345, 198],
+  backspace: [216, 224],
+  lctrl: [318, 171],
+};
+let draggingPt: PtKey | null = null;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function renderCalibration() {
+  const [ex, ey] = kbPts.esc;
+  const [bx, by] = kbPts.backspace;
+  const [cx, cy] = kbPts.lctrl;
+  const rx = bx + (cx - ex);
+  const ry = by + (cy - ey);
+
+  kbCalPoly.setAttribute(
+    'points',
+    `${ex.toFixed(1)},${ey.toFixed(1)} ${bx.toFixed(1)},${by.toFixed(1)} ${rx.toFixed(1)},${ry.toFixed(1)} ${cx.toFixed(1)},${cy.toFixed(1)}`
+  );
+
+  // 绘制 5 行指示线帮助用户肉眼对齐实体键帽
+  kbCalGrid.replaceChildren();
+  for (let i = 1; i < 5; i++) {
+    const t = i / 5;
+    const x1 = ex + (cx - ex) * t;
+    const y1 = ey + (cy - ey) * t;
+    const x2 = bx + (rx - bx) * t;
+    const y2 = by + (ry - by) * t;
+    const line = document.createElementNS(SVG_NS, 'line');
+    line.setAttribute('class', 'cal-grid-line');
+    line.setAttribute('x1', x1.toFixed(1));
+    line.setAttribute('y1', y1.toFixed(1));
+    line.setAttribute('x2', x2.toFixed(1));
+    line.setAttribute('y2', y2.toFixed(1));
+    kbCalGrid.appendChild(line);
+  }
+
+  document.querySelectorAll<SVGGElement>('.cal-handle').forEach((g) => {
+    const key = g.dataset.pt as PtKey;
+    const [px, py] = kbPts[key];
+    g.setAttribute('transform', `translate(${px.toFixed(1)}, ${py.toFixed(1)})`);
+  });
+}
 
 let selectedStyle =
   '3D clay / blind-box vinyl toy style, velvety matte texture, warm studio rim lighting';
@@ -225,15 +300,20 @@ function processSheet() {
 
   controlsEl.hidden = false;
   previewGrid.hidden = false;
+  kbCalBox.hidden = false;
+  kbCalImg.src = processedImages['desk_idle.png'];
+  renderCalibration();
   saveBtn.disabled = false;
-  setStatus('已自动切图并抠图完成！确认无绿边后点击右侧保存。', 'ok');
+  setStatus('已自动切图并抠图完成！可拖动 3 个橙点对齐键盘，确认后点击保存。', 'ok');
 }
 
 function handleFile(file: File) {
+  markDirty();
   const reader = new FileReader();
   reader.onload = () => {
     const img = new Image();
     img.onload = () => {
+      markDirty();
       sourceImg = img;
       processSheet();
     };
@@ -294,16 +374,55 @@ dropZone.addEventListener('drop', (e) => {
   el.addEventListener('input', processSheet);
 });
 
+kbEnableInput.addEventListener('change', () => {
+  kbCalStage.hidden = !kbEnableInput.checked;
+});
+
+document.querySelectorAll<SVGGElement>('.cal-handle').forEach((g) => {
+  g.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    draggingPt = g.dataset.pt as PtKey;
+    kbCalSvg.setPointerCapture(e.pointerId);
+  });
+});
+
+kbCalSvg.addEventListener('pointermove', (e) => {
+  if (!draggingPt) return;
+  const rect = kbCalSvg.getBoundingClientRect();
+  const x = Math.max(0, Math.min(420, ((e.clientX - rect.left) / rect.width) * 420));
+  const y = Math.max(0, Math.min(315, ((e.clientY - rect.top) / rect.height) * 315));
+  kbPts[draggingPt] = [Math.round(x), Math.round(y)];
+  renderCalibration();
+});
+
+kbCalSvg.addEventListener('pointerup', () => {
+  draggingPt = null;
+});
+
+kbCalSvg.addEventListener('pointercancel', () => {
+  draggingPt = null;
+});
+
 saveBtn.addEventListener('click', async () => {
+  if (saving) return;
   const id = petIdInput.value.trim();
   const name = petNameInput.value.trim() || id;
   if (!id || id.startsWith('.') || id.startsWith('__') || /[\\/:]/.test(id)) {
     setStatus('宠物 ID 非法：不能包含 / \\ : 且不能以 . 或 __ 开头', 'err');
     return;
   }
+  const savedRevision = editRevision;
+  saving = true;
   saveBtn.disabled = true;
   setStatus('正在保存宠物包并切换…');
   try {
+    const keyboard = kbEnableInput.checked
+      ? {
+          esc: kbPts.esc,
+          backspace: kbPts.backspace,
+          lctrl: kbPts.lctrl,
+        }
+      : null;
     await invoke('save_pet_pack', {
       id,
       manifest: {
@@ -317,15 +436,18 @@ saveBtn.addEventListener('click', async () => {
           mouseRight: 'desk_mouse_right.png',
           sleep: 'desk_sleep.png',
         },
+        keyboard,
         keyHoldMs: 110,
         idleToSleepSec: 60,
       },
       images: processedImages,
     });
+    dirty = editRevision !== savedRevision;
     setStatus(`已保存「${name}」并切换为当前桌面宠物！`, 'ok');
   } catch (e) {
     setStatus(`保存失败：${String(e)}`, 'err');
   } finally {
+    saving = false;
     saveBtn.disabled = false;
   }
 });

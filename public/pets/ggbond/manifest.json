@@ -1,18 +1,19 @@
 {
   "name": "猪猪侠",
   "mode": "desk",
-  "states": null,
   "desk": {
     "body": "desk_idle.png",
     "tapLeft": "desk_tap_left.png",
     "tapRight": "desk_tap_right.png",
     "mouseLeft": "desk_mouse_left.png",
     "mouseRight": "desk_mouse_right.png",
-    "sleep": "desk_sleep.png",
-    "mousePaw": null,
-    "keyPaw": null
+    "sleep": "desk_sleep.png"
   },
-  "mouse": null,
+  "keyboard": {
+    "esc": [342, 204],
+    "backspace": [212, 230],
+    "lctrl": [315, 179]
+  },
   "keyHoldMs": 110,
   "idleToSleepSec": 60
 }

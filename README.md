@@ -15,12 +15,13 @@ DaTap 使用 Tauri 2 构建，在透明置顶的小窗口里放一只陪你工�
 - **宠物制作向导**：生成图片提示词，导入 3×2 精灵图，自动切图、去除纯绿或品红背景，保存后切换为新宠物。
 - **托盘控制**：显示或隐藏、暂停跟随、调整大小、打开宠物文件夹、刷新宠物列表、设置开机自启。
 - **窗口记忆**：保存窗口位置和尺寸。
+- **软件更新**：启动后台检查，托盘打开关于更新窗口；手动下载、验签、安装并重启，保护未保存向导。
 
 ## 本地开发
 
 ### 环境准备
 
-- Node.js：建议使用 `22`，与发布工作流保持一致。
+- Node.js：建议使用 `22` 或更新版本。
 - pnpm：建议使用 `10`。
 - Rust：稳定版工具链，通过 [rustup](https://rustup.rs/) 安装。
 - 系统构建依赖：参考 [Tauri 环境准备文档](https://v2.tauri.app/start/prerequisites/)。macOS 需要 Xcode Command Line Tools；Windows 需要 Microsoft C++ Build Tools 和 WebView2。
@@ -64,6 +65,7 @@ Tauri 会自动启动 Vite 开发服务，并打开桌面宠物窗口。应用�
 | 刷新宠物列表 | 重新扫描手动添加的宠物包 |
 | 打开宠物文件夹 | 打开应用数据目录下的 `pets/` 文件夹 |
 | 开机自启 | 开启或关闭登录后自动启动 |
+| 关于 DaTap / 检查更新… | 查看版本、更新说明、进度，下载安装并重启 |
 | 退出 | 关闭应用 |
 
 ### macOS 输入监控权限
@@ -160,19 +162,22 @@ DaTap/
 │   ├── icons/                 # 应用与托盘图标
 │   ├── Cargo.toml             # Rust 依赖
 │   └── tauri.conf.json        # 应用与打包配置
-├── .github/workflows/
-│   └── release.yml            # macOS / Windows 打包发布
-└── vite.config.ts             # 宠物窗口与向导的多页面构建配置
+├── scripts/                   # 本地构建、验签、雨云 S3 发布与测试
+├── updates.html               # 关于与更新窗口
+├── RELEASING.md                # 密钥备份、跨平台构建与发布操作
+└── vite.config.ts             # 宠物、向导、更新窗口多页面构建
 ```
 
 原始设计参考见 [桌面宠物（Tauri 2）完整方案](<桌面宠物（Tauri 2）完整方案.md>)。该文档包含早期设计和示例代码，实际行为以当前源码为准。
 
 ## 发布
 
-仓库的 GitHub Actions 工作流支持推送 `v*` 标签或手动触发，分别构建：
+采用 Mac 本地构建与雨云 S3 发布，原 release Actions 已移除。macOS 提供 ARM / Intel 的 app.tar.gz 和 DMG，Windows 通过 cargo-xwin 构建 x64 NSIS。三平台完整且验签通过后才允许发布 stable/latest.json。
 
-- macOS Apple Silicon：`aarch64-apple-darwin`
-- macOS Intel：`x86_64-apple-darwin`
-- Windows：运行器默认目标
+```bash
+node scripts/build-release.mjs darwin-aarch64 --preflight
+node scripts/build-release.mjs windows-x86_64 --preflight
+node --test scripts/release.test.mjs
+```
 
-工作流通过 Tauri Action 将构建产物上传至 GitHub Release，并创建为草稿。正式分发前需另行确认各平台的运行情况、签名及 macOS 公证配置。
+完整构建、发布 dry-run、凭证注入及 **updater 私钥备份** 步骤见 [RELEASING.md](RELEASING.md)。本地私钥在被忽略的 `.private/updater.key`，请离线加密备份，切勿提交。updater 独立签名不等同于 Apple 代码签名或公证；本项目当前没有 Apple 开发证书。实际验证和未完成项见 [TEST_RESULTS.md](TEST_RESULTS.md)。

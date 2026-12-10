@@ -1,3 +1,5 @@
+mod updates;
+
 use std::{
     collections::HashMap,
     fs,
@@ -104,9 +106,17 @@ struct Manifest {
     mode: Option<String>,
     states: Option<States>,
     desk: Option<DeskAssets>,
+    keyboard: Option<KeyboardQuad>,
     mouse: Option<MouseCfg>,
     key_hold_ms: Option<u32>,
     idle_to_sleep_sec: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeyboardQuad {
+    esc: [f64; 2],
+    backspace: [f64; 2],
+    lctrl: [f64; 2],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -350,12 +360,13 @@ fn start_input_listener(app: AppHandle) {
 
     // 钩子线程：回调里只做判断和投递，不做序列化、不碰 WebView
     std::thread::spawn(move || {
-        let mut down: Vec<Key> = Vec::new();
+        // 记录当前按下的键及其时间戳；超过 3 秒未收到松开事件则自动过期，避免漏发 KeyRelease 导致卡键
+        let mut down: Vec<(Key, Instant)> = Vec::new();
         let result = listen(move |event| {
+            let now = Instant::now();
             if let EventType::KeyRelease(k) = event.event_type {
-                let existed = down.contains(&k);
-                down.retain(|d| *d != k);
-                if existed && LISTENING.load(Ordering::Relaxed) && !HIDDEN.load(Ordering::Relaxed) {
+                down.retain(|(d, _)| *d != k);
+                if LISTENING.load(Ordering::Relaxed) && !HIDDEN.load(Ordering::Relaxed) {
                     let _ = tx.send(Input::KeyUp(key_id(k)));
                 }
                 return;
@@ -365,11 +376,20 @@ fn start_input_listener(app: AppHandle) {
             }
             match event.event_type {
                 EventType::KeyPress(k) => {
-                    if !down.contains(&k) {
-                        if down.len() >= 16 {
-                            down.clear();
+                    down.retain(|(d, t)| {
+                        let keep = now.duration_since(*t) < Duration::from_secs(3);
+                        if !keep {
+                            let _ = tx.send(Input::KeyUp(key_id(*d)));
                         }
-                        down.push(k);
+                        keep
+                    });
+                    if !down.iter().any(|(d, _)| *d == k) {
+                        if down.len() >= 16 {
+                            for (d, _) in down.drain(..) {
+                                let _ = tx.send(Input::KeyUp(key_id(d)));
+                            }
+                        }
+                        down.push((k, now));
                         let _ = tx.send(Input::KeyDown(key_id(k)));
                     }
                 }
@@ -556,19 +576,41 @@ fn save_pet_pack(
     Ok(())
 }
 
-fn open_wizard_window(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("wizard") {
-        let _ = w.show();
-        let _ = w.set_focus();
-        return;
+#[tauri::command]
+async fn confirm_wizard_close(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+) -> Result<bool, String> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    if window.label() != "wizard" {
+        return Err("仅供向导使用".into());
     }
-    let _ = WebviewWindowBuilder::new(app, "wizard", WebviewUrl::App("wizard.html".into()))
-        .title("DaTap · 创建宠物向导")
-        .inner_size(720.0, 660.0)
-        .min_inner_size(640.0, 560.0)
-        .resizable(true)
-        .center()
-        .build();
+    Ok(app
+        .dialog()
+        .message("作品尚未保存，关闭后会丢失本次修改。确定放弃吗？")
+        .title("DaTap · 未保存作品")
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "放弃并关闭".into(),
+            "返回保存".into(),
+        ))
+        .blocking_show())
+}
+
+fn open_wizard_window(app: &AppHandle) {
+    updates::with_wizard(app, || {
+        if let Some(w) = app.get_webview_window("wizard") {
+            let _ = w.show();
+            let _ = w.set_focus();
+            return;
+        }
+        let _ = WebviewWindowBuilder::new(app, "wizard", WebviewUrl::App("wizard.html".into()))
+            .title("DaTap · 创建宠物向导")
+            .inner_size(720.0, 660.0)
+            .min_inner_size(640.0, 560.0)
+            .resizable(true)
+            .center()
+            .build();
+    });
 }
 
 // ---------- 托盘 ----------
@@ -623,6 +665,8 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let size_menu = Submenu::with_items(app, "宠物大小", true, &size_refs)?;
 
     let wizard = MenuItem::with_id(app, "wizard", "创建宠物向导…", true, None::<&str>)?;
+    let updates_item =
+        MenuItem::with_id(app, "updates", "关于 DaTap / 检查更新…", true, None::<&str>)?;
     let refresh = MenuItem::with_id(app, "refresh", "刷新宠物列表", true, None::<&str>)?;
     let folder = MenuItem::with_id(app, "folder", "打开宠物文件夹", true, None::<&str>)?;
     let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
@@ -644,6 +688,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         &size_menu,
         &pets_menu,
         &wizard,
+        &updates_item,
         &refresh,
         &folder,
         &autostart,
@@ -656,7 +701,22 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
 
 fn on_menu(app: &AppHandle, id: &str) {
     match id {
-        "quit" => app.exit(0),
+        "quit" => {
+            if app.get_webview_window("wizard").is_some() {
+                open_wizard_window(app);
+                let _ = app.emit_to("wizard", "wizard-exit-blocked", ());
+            } else if !updates::installing(app) {
+                app.exit(0);
+            }
+        }
+        "updates" => {
+            if updates::open(app).is_ok() {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    updates::check(app).await;
+                });
+            }
+        }
         "toggle" => {
             if let Some(w) = app.get_webview_window("pet") {
                 if w.is_visible().unwrap_or(false) {
@@ -794,6 +854,8 @@ fn place_bottom_right(win: &tauri::WebviewWindow) {
 pub fn run() {
     let state_flags = StateFlags::POSITION | StateFlags::SIZE;
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -809,7 +871,12 @@ pub fn run() {
             save_pet_pack,
             listener_error,
             check_input_permission,
-            open_input_settings
+            open_input_settings,
+            confirm_wizard_close,
+            updates::update_status,
+            updates::check_updates,
+            updates::download_update,
+            updates::install_update
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -829,6 +896,13 @@ pub fn run() {
             }
             win.show()?;
 
+            app.manage(updates::Updates::new(
+                app.package_info().version.to_string(),
+            ));
+            let update_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                updates::check(update_app).await;
+            });
             build_tray(app.handle())?;
             start_input_listener(app.handle().clone());
             Ok(())

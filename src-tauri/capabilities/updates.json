@@ -1,0 +1,15 @@
+{
+  "identifier": "updates",
+  "description": "About and update window only",
+  "windows": [
+    "updates"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-update-status",
+    "allow-check-updates",
+    "allow-download-update",
+    "allow-install-update"
+  ]
+}

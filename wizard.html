@@ -100,6 +100,35 @@
           </div>
 
           <div id="preview-grid" class="preview-grid" hidden></div>
+
+          <div id="kb-cal-box" class="kb-cal-box" hidden>
+            <div class="kb-cal-head">
+              <label class="kb-toggle">
+                <input id="kb-enable" type="checkbox" checked />
+                <span>开启键盘按键背光高亮</span>
+              </label>
+              <span class="sub">拖动 3 个橙色圆点贴合新宠物的键盘边缘即可（面向宠物视角）</span>
+            </div>
+            <div id="kb-cal-stage" class="kb-cal-stage">
+              <img id="kb-cal-img" draggable="false" alt="校准预览" />
+              <svg id="kb-cal-svg" viewBox="0 0 420 315" xmlns="http://www.w3.org/2000/svg">
+                <polygon id="kb-cal-poly" class="cal-poly" points="" />
+                <g id="kb-cal-grid"></g>
+                <g class="cal-handle" data-pt="esc">
+                  <circle r="7" />
+                  <text y="16">Esc</text>
+                </g>
+                <g class="cal-handle" data-pt="backspace">
+                  <circle r="7" />
+                  <text y="16">退格</text>
+                </g>
+                <g class="cal-handle" data-pt="lctrl">
+                  <circle r="7" />
+                  <text y="-11">靠宠物角</text>
+                </g>
+              </svg>
+            </div>
+          </div>
         </section>
 
         <!-- Step 3 -->

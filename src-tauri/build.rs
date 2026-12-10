@@ -1,3 +1,17 @@
 fn main() {
-    tauri_build::build()
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "load_pet",
+            "save_pet_pack",
+            "listener_error",
+            "check_input_permission",
+            "open_input_settings",
+            "confirm_wizard_close",
+            "update_status",
+            "check_updates",
+            "download_update",
+            "install_update",
+        ]),
+    ))
+    .expect("build permissions");
 }

@@ -2,12 +2,18 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "pet window",
-  "windows": ["pet"],
+  "windows": [
+    "pet"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
     "core:window:allow-set-ignore-cursor-events",
     "core:window:allow-outer-position",
-    "core:window:allow-scale-factor"
+    "core:window:allow-scale-factor",
+    "allow-load-pet",
+    "allow-listener-error",
+    "allow-check-input-permission",
+    "allow-open-input-settings"
   ]
 }
