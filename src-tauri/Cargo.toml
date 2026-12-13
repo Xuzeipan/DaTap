@@ -1,6 +1,6 @@
 [package]
 name = "datap"
-version = "0.2.0"
+version = "0.2.1"
 description = "DaTap - 跟随你的影子桌面宠物"
 authors = ["DaTap"]
 edition = "2021"

@@ -257,15 +257,42 @@ impl Session {
 }
 struct Attempt {
     rx: mpsc::Receiver<Result<Established, String>>,
-    socket: Arc<Mutex<Option<TcpStream>>>,
+    socket: Arc<Mutex<AttemptSocket>>,
     started: Instant,
     auto: bool,
 }
 impl Drop for Attempt {
     fn drop(&mut self) {
-        if let Some(stream) = self.socket.lock().unwrap().take() {
+        self.socket.lock().unwrap().cancel();
+    }
+}
+impl Attempt {
+    fn expired(&self, now: Instant) -> bool {
+        now.duration_since(self.started) >= Duration::from_secs(5)
+    }
+}
+#[derive(Default)]
+struct AttemptSocket {
+    cancelled: bool,
+    stream: Option<TcpStream>,
+}
+impl AttemptSocket {
+    fn register(&mut self, stream: TcpStream) -> Result<(), String> {
+        if self.cancelled {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err("已取消".into());
+        }
+        self.stream = Some(stream);
+        Ok(())
+    }
+    fn cancel(&mut self) {
+        self.cancelled = true;
+        if let Some(stream) = self.stream.take() {
             let _ = stream.shutdown(Shutdown::Both);
         }
+    }
+    fn handoff(&mut self) {
+        self.stream.take();
     }
 }
 struct ManagerState {
@@ -362,7 +389,7 @@ impl ManagerState {
         }
         let private = self.private.ok_or("本机身份不可用")?;
         let config = self.v.config.clone();
-        let socket = Arc::new(Mutex::new(None));
+        let socket = Arc::new(Mutex::new(AttemptSocket::default()));
         let handle = socket.clone();
         let (tx, rx) = mpsc::channel();
         self.attempt = Some(Attempt {
@@ -380,10 +407,8 @@ impl ManagerState {
                     None => TcpStream::connect_timeout(&(ip, PORT).into(), Duration::from_secs(2))
                         .map_err(|e| format!("无法连接 {ip}，请检查共享、网络和防火墙。{e}"))?,
                 };
-                if Arc::strong_count(&handle) == 1 {
-                    return Err("已取消".into());
-                }
-                *handle.lock().unwrap() = Some(stream.try_clone().map_err(err)?);
+                let registered = stream.try_clone().map_err(err)?;
+                handle.lock().unwrap().register(registered)?;
                 handshake(stream, private, ip, outgoing, expected, auto, config)
             })();
             let _ = tx.send(result);
@@ -535,17 +560,27 @@ impl ManagerState {
         } else if let Some(a) = &self.attempt {
             let outcome = match a.rx.try_recv() {
                 Ok(r) => r,
-                Err(mpsc::TryRecvError::Empty) if a.started.elapsed() < Duration::from_secs(5) => {
-                    return Ok(())
-                }
+                Err(mpsc::TryRecvError::Empty) if !a.expired(Instant::now()) => return Ok(()),
                 _ => Err("握手超时".into()),
             };
             let auto = a.auto;
-            a.socket.lock().unwrap().take();
-            self.attempt.take();
             match outcome {
-                Ok(e) => self.session = Some(Session::new(e, &mut self.v)?),
+                Ok(e) => match Session::new(e, &mut self.v) {
+                    Ok(session) => {
+                        // The session now owns the handshake stream. Disarm cancellation only
+                        // after all fallible session initialization has completed.
+                        a.socket.lock().unwrap().handoff();
+                        self.attempt.take();
+                        self.session = Some(session);
+                    }
+                    Err(e) => {
+                        self.clear();
+                        self.backoff();
+                        return Err(e);
+                    }
+                },
                 Err(e) => {
+                    self.attempt.take();
                     self.v.phase = "idle".into();
                     self.backoff();
                     if !auto || e.contains("身份") {
@@ -681,6 +716,174 @@ pub fn run(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod attempt_tests {
+    use super::*;
+    use std::io::Read;
+
+    fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    fn attempt(socket: Arc<Mutex<AttemptSocket>>, started: Instant) -> Attempt {
+        let (_tx, rx) = mpsc::channel();
+        Attempt {
+            rx,
+            socket,
+            started,
+            auto: false,
+        }
+    }
+
+    #[test]
+    fn cancellation_before_registration_rejects_socket() {
+        let (stream, mut peer) = socket_pair();
+        let shared = Arc::new(Mutex::new(AttemptSocket::default()));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let worker_shared = shared.clone();
+        let worker_barrier = barrier.clone();
+        let worker = thread::spawn(move || {
+            worker_barrier.wait();
+            worker_barrier.wait();
+            worker_shared.lock().unwrap().register(stream).is_err()
+        });
+        barrier.wait();
+        drop(attempt(shared, Instant::now()));
+        barrier.wait();
+        assert!(worker.join().unwrap());
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut byte = [0];
+        assert_eq!(peer.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn cancellation_after_registration_interrupts_worker() {
+        let (stream, mut peer) = socket_pair();
+        let shared = Arc::new(Mutex::new(AttemptSocket::default()));
+        shared.lock().unwrap().register(stream).unwrap();
+        let mut worker_stream = shared
+            .lock()
+            .unwrap()
+            .stream
+            .as_ref()
+            .unwrap()
+            .try_clone()
+            .unwrap();
+        worker_stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let worker = thread::spawn(move || {
+            let mut byte = [0];
+            worker_stream.read(&mut byte).unwrap()
+        });
+        drop(attempt(shared, Instant::now()));
+        assert_eq!(worker.join().unwrap(), 0);
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut byte = [0];
+        assert_eq!(peer.read(&mut byte).unwrap(), 0);
+    }
+
+    fn manager() -> ManagerState {
+        let mut v = View::default();
+        v.config.enabled = true;
+        ManagerState {
+            v,
+            path: PathBuf::new(),
+            lan: vec![(
+                "192.168.1.1".parse().unwrap(),
+                "255.255.255.0".parse().unwrap(),
+            )],
+            discovery: None,
+            listeners: vec![TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()],
+            private: Some([7; 32]),
+            attempt: None,
+            session: None,
+            retry: Instant::now(),
+            failures: 0,
+            next_check: Instant::now() + Duration::from_secs(60),
+        }
+    }
+
+    fn incoming(m: &mut ManagerState) -> TcpStream {
+        let (stream, peer) = socket_pair();
+        // Simulate an accepted LAN address. All actual traffic stays on loopback.
+        m.begin(
+            "192.168.1.2".parse().unwrap(),
+            Some(stream),
+            String::new(),
+            false,
+        )
+        .unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        peer
+    }
+
+    #[test]
+    fn timeout_drops_attempt_and_closes_socket() {
+        let mut m = manager();
+        for _ in 0..8 {
+            let mut peer = incoming(&mut m);
+            let a = m.attempt.as_mut().unwrap();
+            let worker = Arc::downgrade(&a.socket);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while a.socket.lock().unwrap().stream.is_none() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            a.started -= Duration::from_secs(6);
+            assert_eq!(m.poll().unwrap_err(), "握手超时");
+            assert!(m.attempt.is_none() && m.session.is_none());
+            assert_eq!(m.v.phase, "idle");
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            // The worker is the only remaining owner until the blocking handshake exits.
+            while worker.upgrade().is_some() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    #[test]
+    fn successful_handoff_preserves_connection_and_allows_new_attempt() {
+        let mut m = manager();
+        let mut first = incoming(&mut m);
+        m.close(false);
+        assert_eq!(first.read(&mut [0]).unwrap(), 0);
+        let peer = incoming(&mut m);
+        let mut client = handshake(
+            peer,
+            [1; 32],
+            Ipv4Addr::LOCALHOST,
+            true,
+            String::new(),
+            false,
+            Config::default(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while m.session.is_none() {
+            m.poll().unwrap();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(m.attempt.is_none());
+        client.channel.send(&Msg::Ping(42)).unwrap();
+        loop {
+            if let Some(msg) = m.session.as_mut().unwrap().ch.poll().unwrap() {
+                assert_eq!(msg, Msg::Ping(42));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        m.session.as_mut().unwrap().ch.send(&Msg::Pong(42)).unwrap();
+        assert_eq!(client.channel.recv().unwrap(), Msg::Pong(42));
     }
 }
 
