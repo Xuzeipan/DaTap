@@ -175,3 +175,13 @@ cargo test --locked --all-targets -- --include-ignored --nocapture
 | Apple Silicon | `1ecd5c6f4d4a67f19173848f4833c97da0ec6af972d18901bcec4cc0530f2f56` |
 | Intel Mac | `afdcb7cdad4dadbd925596629315c89159761b55b878bca1783a45d4d2a4b6f0` |
 | Windows x64 | `7dc8a1573d1453e70bc4bc1de80e524c5ca72e73b2dd6e4bd70eb4fe9b671db0` |
+
+## 2026-12-13 · 设备互联握手取消与超时
+
+基于 `main` 的 `b7bb382`。两处缺陷共用一个连接生命周期，修复范围限于 `src-tauri/src/link/manager.rs` 和回归测试。
+
+- **LINK-001** 由连接尝试负责关闭已登记的 socket。只有成功构造会话后才解除关闭保护。握手失败、超时或取消时，对底层连接执行双向关闭，唤醒阻塞中的工作线程。
+- **LINK-002** 用同一把锁保护取消状态和 socket 登记。取消先发生时，登记失败且不进入握手。登记先发生时，取消方能找到并关闭 socket。锁不跨越网络握手。
+- **验收方式** 使用本机 TCP 回环连接，分别控制登记前、登记后和超时三个时序。检查对端能观察到关闭、旧线程退出且不能产生新会话。随后验证新连接能正常完成握手并继续通信。
+
+**结果**　macOS 本机执行 `cargo test --offline --locked --manifest-path src-tauri/Cargo.toml --all-targets -- --include-ignored`，27 项全部通过。新增 4 项回归测试覆盖登记前后取消、连续 8 次超时、取消后重新连接与加密消息收发。超时测试回拨连接起始时间，使用真实 TCP 连接，检查对端读到 EOF 且工作线程释放最后一个共享引用。`cargo clippy --offline --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` 退出码为 0，有 1 条 warning。修改文件 `manager.rs` 单独运行 rustfmt 检查通过；crate 级 `cargo fmt --check` 仍会报告 `lib.rs` 中与本次修复无关的既有格式差异。尚未双机实测。
