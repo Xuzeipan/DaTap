@@ -8,6 +8,7 @@ export default defineConfig(async () => ({
   build: {
     rollupOptions: {
       input: {
+        link: resolve(__dirname, "link.html"),
         main: resolve(__dirname, "index.html"),
         wizard: resolve(__dirname, "wizard.html"),
         updates: resolve(__dirname, "updates.html"),

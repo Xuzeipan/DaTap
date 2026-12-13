@@ -1,6 +1,6 @@
 [package]
 name = "datap"
-version = "0.1.0"
+version = "0.2.0"
 description = "DaTap - 跟随你的影子桌面宠物"
 authors = ["DaTap"]
 edition = "2021"
@@ -23,3 +23,20 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 rdev = { package = "openloaf-rdev", version = "0.5.1" }
+
+snow = "0.9.6"
+sha2 = "0.10"
+getrandom = "0.3"
+x25519-dalek = "2"
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
+mdns-sd = "0.17"
+if-addrs = "0.15"
+hostname = "0.4"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = {version="0.61",features= ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_System_LibraryLoader"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = {version="0.25",features= ["highsierra"] }
+core-foundation = "0.10"

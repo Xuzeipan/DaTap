@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>开启键鼠共享后，DaTap 会在局域网内发现设备并与配对的电脑建立加密连接。</string>
+  <key>NSBonjourServices</key>
+  <array><string>_datap._tcp</string></array>
+</dict>
+</plist>

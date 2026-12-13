@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>DaTap · 设备互联</title>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <svg
+          width="30"
+          height="30"
+          viewBox="0 0 32 32"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.3"
+          stroke-linecap="round"
+        >
+          <rect x="2" y="6" width="18" height="14" rx="3" />
+          <rect x="13" y="13" width="17" height="13" rx="3" fill="#342523" />
+          <path d="M6 24h4m8 5h7" />
+        </svg>
+      </div>
+      <div class="grow">
+        <h1>设备互联</h1>
+        <p id="status" role="status">正在读取本机状态…</p>
+      </div>
+      <label class="row">键鼠共享<input id="on" type="checkbox" role="switch" /></label>
+    </header>
+    <nav>
+      <button data-tab="home" class="active">连接</button><button data-tab="trusted">信任设备</button
+      ><button data-tab="prefs">控制设置</button>
+    </nav>
+    <main>
+      <article id="alert" hidden>
+        <span id="error" role="alert" class="grow"></span><button id="retry">重试</button>
+      </article>
+      <section id="home">
+        <article class="row" id="self">
+          <span class="dot"></span>
+          <div class="grow"><strong id="name">本机</strong> <small>本机</small></div>
+          <code id="ip"></code>
+        </article>
+        <div id="off" class="empty">
+          <img src="/pets/default/desk_idle.png" width="154" height="116" alt="" />
+          <h2>用一套键鼠操作两台电脑</h2>
+          <p>将两台电脑接入同一局域网，在两端开启键鼠共享。<br />首次连接时，请在两块屏幕上核对配对码。</p>
+          <button class="primary" id="enable">开启键鼠共享</button>
+        </div>
+        <div id="discover" hidden>
+          <div class="row">
+            <h2 class="grow">附近设备</h2>
+            <button id="refresh">刷新</button>
+          </div>
+          <div id="nearby"></div>
+          <form id="manual" class="row">
+            <label for="address">手动连接</label
+            ><input
+              class="grow"
+              id="address"
+              required
+              placeholder="输入对方的局域网 IPv4 地址"
+              maxlength="15"
+              autocomplete="off"
+            /><button class="primary">连接</button>
+          </form>
+          <p>找不到设备？请确认两端已开启共享，允许本地网络访问。Windows 请放行专用网络。</p>
+        </div>
+        <div id="waiting" class="empty" hidden>
+          <h2>正在建立加密连接…</h2>
+          <button data-disconnect>取消</button>
+        </div>
+        <div id="pair" hidden class="empty">
+          <h2 id="who"></h2>
+          <p id="direction"></p>
+          <p>请逐位核对两端的数字，不一致请拒绝。</p>
+          <div id="code"></div>
+          <p id="time"></p>
+          <label class="row"><input type="checkbox" id="trust" />信任此设备并允许自动重连</label>
+          <div class="row">
+            <button data-disconnect>拒绝</button
+            ><button class="primary" id="confirm">数字一致，确认配对</button>
+          </div>
+        </div>
+        <div id="connected" hidden>
+          <div class="row">
+            <strong class="grow" id="security"></strong><span id="latency"></span
+            ><button data-disconnect>断开</button>
+          </div>
+          <div id="board">
+            <div id="local" class="screen">本机</div>
+            <button class="screen" id="other" title="拖动到本机屏幕的任一侧"></button>
+          </div>
+          <div class="row center">
+            拖动屏幕或选择对方位置<select id="side" aria-label="对方位置">
+              <option value="Left">左侧</option>
+              <option value="Right">右侧</option>
+              <option value="Top">上方</option>
+              <option value="Bottom">下方</option>
+            </select>
+          </div>
+          <article class="row">
+            <div class="grow">
+              <strong id="ready"></strong>
+              <p id="verify"></p>
+            </div>
+            <button id="switch" class="primary">切换控制</button>
+          </article>
+        </div>
+      </section>
+      <section id="trusted" hidden>
+        <h2>已信任设备</h2>
+        <p>只有双方均允许时才会自动重连。断开后会暂停该设备的自动重连。</p>
+        <div id="records"></div>
+      </section>
+      <section id="prefs" hidden>
+        <form id="options">
+          <div class="grid">
+            <label>本机名称<input name="name" maxlength="32" required /></label>
+            <label
+              >新设备控制方向<select name="mode">
+                <option value="Both">双向</option>
+                <option value="Send">仅控制</option>
+                <option value="Receive">仅被控制</option>
+              </select></label
+            >
+            <label>边缘停留（毫秒）<input type="number" name="dwell" required min="0" max="500" /></label>
+            <label>鼠标灵敏度（%）<input type="number" name="speed" required min="50" max="200" /></label>
+            <label
+              >切换控制<select name="switch">
+                <option value="44">Ctrl + Alt + Space</option>
+                <option value="58">Ctrl + Alt + F1</option>
+                <option value="59">Ctrl + Alt + F2</option>
+              </select></label
+            >
+            <label
+              >紧急退出<select name="escape">
+                <option value="41">Ctrl + Alt + Esc</option>
+                <option value="68">Ctrl + Alt + F11</option>
+                <option value="69">Ctrl + Alt + F12</option>
+              </select></label
+            >
+            <label class="row"><input name="edge" type="checkbox" />边缘切换</label>
+            <label class="row"><input name="reverse" type="checkbox" />反向滚动</label>
+            <label class="row"><input name="smart" type="checkbox" />智能映射 Command / Ctrl</label>
+            <label class="row"><input name="tips" type="checkbox" />切换提示</label>
+          </div>
+          <div class="row">
+            <p class="grow">Mac 上 Alt 对应 Option。快捷键冲突时可更换后重新验证。</p>
+            <button class="primary">保存设置</button>
+          </div>
+        </form>
+      </section>
+      <footer class="row">
+        <span class="grow">仅共享键鼠 · 不传输屏幕和剪贴板</span><button id="input">输入监控</button
+        ><button id="permission">系统权限</button>
+      </footer>
+    </main>
+    <div id="toast" role="status" hidden></div>
+    <script type="module" src="/src/link/index.ts"></script>
+  </body>
+</html>
