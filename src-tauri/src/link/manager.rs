@@ -1,0 +1,924 @@
+use super::{control::Control, discovery::*, *};
+use std::net::{Shutdown, TcpListener, TcpStream};
+fn identity() -> Result<Key, String> {
+    let entry = keyring::Entry::new("com.datap.app.link", "noise-identity-v1").map_err(err)?;
+    match entry.get_secret() {
+        Ok(bytes) => bytes
+            .try_into()
+            .map_err(|_| "系统凭据中的设备密钥已损坏".into()),
+        Err(keyring::Error::NoEntry) => {
+            let private = random()?;
+            entry.set_secret(&private).map_err(err)?;
+            Ok(private)
+        }
+        Err(e) => Err(format!("无法读取系统凭据。{e}")),
+    }
+}
+struct Established {
+    channel: Channel,
+    peer: Peer,
+    mode: Mode,
+    auto: bool,
+    outgoing: bool,
+}
+fn handshake(
+    stream: TcpStream,
+    private: Key,
+    ip: Ipv4Addr,
+    outgoing: bool,
+    expected: String,
+    auto: bool,
+    config: Config,
+) -> Result<Established, String> {
+    let mut channel = Channel::connect(stream, &private, outgoing)?;
+    let peer_id = id(&channel.peer);
+    if !expected.is_empty() && expected != peer_id {
+        return Err("对方身份已变化，请核实设备后重新配对".into());
+    }
+    let pinned = config.trust(&peer_id);
+    if pinned.is_some_and(|t| t.public != channel.peer) {
+        return Err("可信身份不匹配，请重新配对".into());
+    }
+    let trusted = pinned.is_some_and(|t| (t.auto && !t.paused) || outgoing && !auto);
+    channel.send(&Msg::Hello {
+        name: config.options.name.clone(),
+        mac: cfg!(target_os = "macos"),
+        trusted,
+        auto,
+        mode: pinned.map_or(config.options.mode, |t| t.mode),
+    })?;
+    let Msg::Hello {
+        name,
+        mac,
+        mode,
+        trusted: remote,
+        auto: remote_auto,
+    } = channel.recv()?
+    else {
+        return Err("协议版本不匹配".into());
+    };
+    if !valid_name(&name) {
+        return Err("设备名称无效".into());
+    }
+    let resume = trusted && remote;
+    if (auto || remote_auto) && !resume {
+        return Err("自动重连未获双方授权".into());
+    }
+    Ok(Established {
+        channel,
+        peer: Peer {
+            id: peer_id,
+            name,
+            os: if mac { "macos" } else { "windows" }.into(),
+            ip,
+            compatible: true,
+            full: String::new(),
+        },
+        mode,
+        auto: resume,
+        outgoing,
+    })
+}
+struct Session {
+    ch: Channel,
+    started: Instant,
+    last: Instant,
+    ping: Instant,
+    waiting: u64,
+    local: bool,
+    remote: bool,
+    remember: bool,
+    control: Option<Control>,
+    outgoing: bool,
+    ready_sent: bool,
+}
+impl Session {
+    fn new(e: Established, v: &mut View) -> Result<Self, String> {
+        e.channel.stream.set_nonblocking(true).map_err(err)?;
+        v.side = v
+            .config
+            .trust(&e.peer.id)
+            .map_or(if e.outgoing { Side::Right } else { Side::Left }, |t| {
+                t.side
+            });
+        v.local = v.config.mode(&e.peer.id);
+        v.remote = e.mode;
+        v.peer = Some(e.peer);
+        v.phase = if e.auto { "auth" } else { "pair" }.into();
+        v.remaining = 60;
+        v.error.clear();
+        if !e.auto {
+            v.code = e.channel.code.clone();
+            v.token = id(&random()?);
+        }
+        Ok(Self {
+            ch: e.channel,
+            started: Instant::now(),
+            last: Instant::now(),
+            ping: Instant::now(),
+            waiting: 0,
+            local: e.auto,
+            remote: e.auto,
+            remember: false,
+            control: None,
+            outgoing: e.outgoing,
+            ready_sent: false,
+        })
+    }
+    fn close(&mut self) {
+        self.control.take();
+        let _ = self.ch.send(&Msg::Disconnect);
+        let _ = self.ch.stream.shutdown(Shutdown::Both);
+    }
+    fn confirm(&mut self, v: &mut View, token: String, trust: bool) -> Result<(), String> {
+        if v.phase != "pair"
+            || token != v.token
+            || self.local
+            || self.started.elapsed() >= Duration::from_secs(60)
+        {
+            return Err("本次配对已失效".into());
+        }
+        self.ch.send(&Msg::Confirm)?;
+        self.remember = trust;
+        self.local = true;
+        v.confirmed = true;
+        Ok(())
+    }
+    fn layout(&mut self, v: &mut View, path: &PathBuf, side: Side) -> Result<(), String> {
+        if let Some(c) = self.control.as_mut() {
+            if let Some(m) = c.release() {
+                self.ch.send(&m)?;
+            }
+            v.side = side;
+            if let Some(t) = v
+                .config
+                .trusted
+                .iter_mut()
+                .find(|t| t.id == v.peer.as_ref().unwrap().id)
+            {
+                if t.side != side {
+                    t.side = side;
+                    v.config.save(path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn tick(&mut self, v: &mut View, path: &PathBuf) -> Result<(), String> {
+        let elapsed = self.started.elapsed();
+        if self.control.is_none() {
+            v.remaining = 60u64.saturating_sub(elapsed.as_secs());
+            if v.remaining == 0 {
+                return Err("配对已超时".into());
+            }
+        }
+        if self.last.elapsed() >= Duration::from_secs(1) {
+            return Err("心跳超时，已恢复本机控制".into());
+        }
+        let mut out = vec![];
+        if self.ping.elapsed() >= Duration::from_millis(250) {
+            self.ping = Instant::now();
+            self.waiting = elapsed.as_millis() as u64;
+            out.push(Msg::Ping(self.waiting));
+        }
+        if self.local && self.remote && !self.ready_sent {
+            self.ready_sent = true;
+            out.push(Msg::Ready);
+        }
+        for _ in 0..64 {
+            let Some(msg) = self.ch.poll()? else { break };
+            match msg {
+                Msg::Disconnect => return Err("对方已断开".into()),
+                Msg::Ping(n) => out.push(Msg::Pong(n)),
+                Msg::Pong(n) if n == self.waiting => {
+                    self.last = Instant::now();
+                    v.rtt = self.started.elapsed().as_millis() as u64 - n
+                }
+                Msg::Pong(_) => {}
+                Msg::Confirm if !self.remote && self.control.is_none() => {
+                    self.remote = true;
+                    if self.local && !self.ready_sent {
+                        out.push(Msg::Ready);
+                        self.ready_sent = true;
+                    }
+                }
+                Msg::Ready if self.local && self.remote && self.control.is_none() => {
+                    if !self.ready_sent {
+                        out.push(Msg::Ready);
+                        self.ready_sent = true;
+                    }
+                    let peer = v.peer.as_ref().unwrap();
+                    if self.remember && v.config.trust(&peer.id).is_none() {
+                        v.config.trusted.push(Trust {
+                            id: peer.id.clone(),
+                            public: self.ch.peer,
+                            paused: false,
+                            name: peer.name.clone(),
+                            os: peer.os.clone(),
+                            auto: true,
+                            mode: v.local,
+                            side: v.side,
+                            ip: peer.ip,
+                        });
+                        v.config.save(path)?;
+                    }
+                    if let Some(t) = v.config.trusted.iter_mut().find(|t| t.id == peer.id) {
+                        if t.ip != peer.ip || t.paused || t.name != peer.name {
+                            t.ip = peer.ip;
+                            t.paused = false;
+                            t.name = peer.name.clone();
+                            v.config.save(path)?;
+                        }
+                    }
+                    v.phase = "connected".into();
+                    v.code.clear();
+                    v.token.clear();
+                    self.control = Some(Control::new(v));
+                    if self.outgoing {
+                        out.push(Msg::Layout(v.side.flip()));
+                    }
+                }
+                Msg::Layout(side) if self.control.is_some() => self.layout(v, path, side)?,
+                other => self
+                    .control
+                    .as_mut()
+                    .ok_or("未授权的控制请求")?
+                    .handle(other, v, &mut out)?,
+            }
+        }
+        if let Some(c) = &mut self.control {
+            c.tick(v, &mut out)?;
+        }
+        for msg in out {
+            self.ch.send(&msg)?;
+        }
+        Ok(())
+    }
+}
+struct Attempt {
+    rx: mpsc::Receiver<Result<Established, String>>,
+    socket: Arc<Mutex<Option<TcpStream>>>,
+    started: Instant,
+    auto: bool,
+}
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if let Some(stream) = self.socket.lock().unwrap().take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+struct ManagerState {
+    v: View,
+    path: PathBuf,
+    lan: Lan,
+    discovery: Option<Discovery>,
+    listeners: Vec<TcpListener>,
+    private: Option<Key>,
+    attempt: Option<Attempt>,
+    session: Option<Session>,
+    retry: Instant,
+    failures: usize,
+    next_check: Instant,
+}
+impl ManagerState {
+    fn clear(&mut self) {
+        self.session.take();
+        self.attempt.take();
+        let v = &mut self.v;
+        v.peer = None;
+        v.phase = "idle".into();
+        v.code.clear();
+        v.token.clear();
+        v.confirmed = false;
+        v.role.clear();
+        v.ready = false;
+        v.remote_ready = false;
+        v.verified = 0;
+        v.hook.clear();
+        v.rtt = 0;
+    }
+    fn close(&mut self, pause: bool) {
+        if let Some(s) = self.session.as_mut() {
+            s.close();
+        }
+        if pause {
+            if let Some(p) = &self.v.peer {
+                if let Some(t) = self.v.config.trusted.iter_mut().find(|t| t.id == p.id) {
+                    t.paused = true;
+                }
+            }
+        }
+        self.clear();
+    }
+    fn network(&mut self) -> Result<(), String> {
+        self.close(false);
+        self.discovery.take();
+        self.listeners.clear();
+        self.v.nearby.clear();
+        self.v.error.clear();
+        self.lan = interfaces();
+        self.v.ips = self.lan.iter().map(|i| i.0).collect();
+        self.retry = Instant::now();
+        self.failures = 0;
+        if !self.v.config.enabled {
+            self.private = None;
+            return Ok(());
+        }
+        if self.lan.is_empty() {
+            return Err("未找到局域网 IPv4 地址，请检查 Wi-Fi 或网线".into());
+        }
+        if self.private.is_none() {
+            let k = identity()?;
+            self.v.id = id(&public(k));
+            self.private = Some(k);
+        }
+        self.listeners = bind(&self.lan)?;
+        self.advertise()
+    }
+    fn advertise(&mut self) -> Result<(), String> {
+        self.discovery.take();
+        self.v.nearby.clear();
+        if !self.listeners.is_empty() {
+            self.discovery = Some(
+                Discovery::start(&self.lan, &self.v.config.options.name, &self.v.id)
+                    .map_err(|e| format!("自动发现不可用，可使用手动 IP。{e}"))?,
+            );
+        }
+        Ok(())
+    }
+    fn begin(
+        &mut self,
+        ip: Ipv4Addr,
+        stream: Option<TcpStream>,
+        expected: String,
+        auto: bool,
+    ) -> Result<(), String> {
+        if !self.v.config.enabled || self.listeners.is_empty() || !allows(&self.lan, ip) {
+            return Err("只能连接同一局域网内的其他设备，请检查共享开关与 IP".into());
+        }
+        if self.attempt.is_some() || self.session.is_some() {
+            return Err("已有连接或请求，请先断开".into());
+        }
+        let private = self.private.ok_or("本机身份不可用")?;
+        let config = self.v.config.clone();
+        let socket = Arc::new(Mutex::new(None));
+        let handle = socket.clone();
+        let (tx, rx) = mpsc::channel();
+        self.attempt = Some(Attempt {
+            rx,
+            socket,
+            started: Instant::now(),
+            auto,
+        });
+        self.v.phase = "connecting".into();
+        thread::spawn(move || {
+            let result = (|| {
+                let outgoing = stream.is_none();
+                let stream = match stream {
+                    Some(s) => s,
+                    None => TcpStream::connect_timeout(&(ip, PORT).into(), Duration::from_secs(2))
+                        .map_err(|e| format!("无法连接 {ip}，请检查共享、网络和防火墙。{e}"))?,
+                };
+                if Arc::strong_count(&handle) == 1 {
+                    return Err("已取消".into());
+                }
+                *handle.lock().unwrap() = Some(stream.try_clone().map_err(err)?);
+                handshake(stream, private, ip, outgoing, expected, auto, config)
+            })();
+            let _ = tx.send(result);
+        });
+        Ok(())
+    }
+    fn action(&mut self, a: Action) -> Result<(), String> {
+        self.v.error.clear();
+        match a {
+            Action::Enable { on } => {
+                self.v.config.enabled = on;
+                self.v.config.save(&self.path).inspect_err(|_| {
+                    self.v.config.enabled = false;
+                    let _ = self.network();
+                })?;
+                return self.network();
+            }
+            Action::Refresh => {
+                return if self.session.is_none() {
+                    self.network()
+                } else {
+                    self.advertise()
+                }
+            }
+            Action::Connect { ip, id } => return self.begin(ip, None, id, false),
+            Action::Confirm { token, trust } => {
+                return self.session.as_mut().ok_or("配对已过期")?.confirm(
+                    &mut self.v,
+                    token,
+                    trust,
+                )
+            }
+            Action::Disconnect => self.close(true),
+            Action::Forget { id } => {
+                if self.attempt.is_some() || self.v.peer.as_ref().is_some_and(|p| p.id == id) {
+                    self.close(false)
+                }
+                self.v.config.trusted.retain(|t| t.id != id)
+            }
+            Action::Trust { id, auto, mode } => {
+                if let Some(t) = self.v.config.trusted.iter_mut().find(|t| t.id == id) {
+                    t.auto = auto;
+                    if auto {
+                        t.paused = false;
+                    }
+                    t.mode = mode;
+                }
+                if self.v.peer.as_ref().is_some_and(|p| p.id == id) {
+                    self.v.local = mode;
+                }
+                if self.attempt.is_some() {
+                    self.clear();
+                }
+            }
+            Action::Set { options } => {
+                let rename = options.name != self.v.config.options.name;
+                self.v.config.options = options;
+                self.v.config.save(&self.path)?;
+                if let Some(p) = &self.v.peer {
+                    self.v.local = self.v.config.mode(&p.id);
+                }
+                if rename {
+                    self.advertise()?
+                }
+                return Ok(());
+            }
+            Action::Layout { side } => {
+                if let Some(s) = self.session.as_mut() {
+                    if s.control.is_some() {
+                        s.layout(&mut self.v, &self.path, side)?;
+                        s.ch.send(&Msg::Layout(side.flip()))?;
+                    }
+                }
+            }
+            Action::Toggle => {
+                if let Some(c) = self.session.as_ref().and_then(|s| s.control.as_ref()) {
+                    c.toggle()
+                }
+                return Ok(());
+            }
+            Action::Retry => {
+                if let Some(s) = self.session.as_mut() {
+                    if let Some(mut c) = s.control.take() {
+                        let counters = c.counters();
+                        if let Some(m) = c.release() {
+                            s.ch.send(&m)?;
+                        }
+                        drop(c);
+                        let mut next = Control::new(&self.v);
+                        next.resume(counters);
+                        s.control = Some(next);
+                    }
+                } else {
+                    return self.network();
+                }
+            }
+            _ => {}
+        }
+        self.v.config.save(&self.path)
+    }
+    fn backoff(&mut self) {
+        self.retry = Instant::now() + Duration::from_secs([1, 2, 5, 10, 30][self.failures.min(4)]);
+        self.failures += 1;
+    }
+    fn poll(&mut self) -> Result<(), String> {
+        if !self.v.config.enabled {
+            return Ok(());
+        }
+        if Instant::now() >= self.next_check {
+            self.next_check = Instant::now() + Duration::from_secs(3);
+            if interfaces() != self.lan {
+                return self.network();
+            }
+        }
+        if let Some(d) = &self.discovery {
+            let old = self.v.nearby.len();
+            d.poll(&self.lan, &mut self.v);
+            if self.v.nearby.len() > old
+                && self.v.nearby.iter().any(|p| {
+                    self.v.id < p.id
+                        && self
+                            .v
+                            .config
+                            .trust(&p.id)
+                            .is_some_and(|t| t.auto && !t.paused)
+                })
+            {
+                self.retry = Instant::now();
+            }
+        }
+        if let Some(s) = &mut self.session {
+            if let Err(e) = s.tick(&mut self.v, &self.path) {
+                let deliberate = e == "对方已断开";
+                let second = self.v.peer.as_ref().is_some_and(|p| self.v.id > p.id);
+                self.clear();
+                self.failures = 0;
+                self.backoff();
+                if second {
+                    self.retry += Duration::from_millis(800);
+                }
+                if deliberate {
+                    self.retry = Instant::now() + Duration::from_secs(30);
+                }
+                return Err(e);
+            }
+            if self.v.phase == "connected" {
+                self.failures = 0;
+            }
+        } else if let Some(a) = &self.attempt {
+            let outcome = match a.rx.try_recv() {
+                Ok(r) => r,
+                Err(mpsc::TryRecvError::Empty) if a.started.elapsed() < Duration::from_secs(5) => {
+                    return Ok(())
+                }
+                _ => Err("握手超时".into()),
+            };
+            let auto = a.auto;
+            a.socket.lock().unwrap().take();
+            self.attempt.take();
+            match outcome {
+                Ok(e) => self.session = Some(Session::new(e, &mut self.v)?),
+                Err(e) => {
+                    self.v.phase = "idle".into();
+                    self.backoff();
+                    if !auto || e.contains("身份") {
+                        return Err(e);
+                    }
+                }
+            }
+        } else if let Some((stream, ip)) = accept(&self.listeners, &self.lan) {
+            self.begin(ip, Some(stream), String::new(), false)?;
+        } else if Instant::now() >= self.retry && !self.listeners.is_empty() {
+            let list: Vec<_> = self
+                .v
+                .config
+                .trusted
+                .iter()
+                .filter(|t| t.auto && !t.paused)
+                .collect();
+            // Give the lower identity the first dial, then alternate fallback attempts.
+            if !list.is_empty() {
+                let t = list[self.failures % list.len()];
+                if t.id < self.v.id && self.failures == 0 {
+                    self.failures = 1;
+                    self.retry = Instant::now() + Duration::from_millis(1800);
+                    return Ok(());
+                }
+                let ip = self
+                    .v
+                    .nearby
+                    .iter()
+                    .find(|p| p.id == t.id && p.compatible)
+                    .map_or(t.ip, |p| p.ip);
+                if allows(&self.lan, ip) {
+                    self.begin(ip, None, t.id.clone(), true)?;
+                } else {
+                    self.backoff();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+pub fn run(
+    app: AppHandle,
+    v: View,
+    path: PathBuf,
+    rx: mpsc::Receiver<Action>,
+    view: Arc<Mutex<View>>,
+) {
+    let mut m = ManagerState {
+        v,
+        path,
+        lan: vec![],
+        discovery: None,
+        listeners: vec![],
+        private: None,
+        attempt: None,
+        session: None,
+        retry: Instant::now(),
+        failures: 0,
+        next_check: Instant::now(),
+    };
+    let read_error = std::mem::take(&mut m.v.error);
+    if let Err(e) = m.network() {
+        m.v.error = e;
+    }
+    if !read_error.is_empty() {
+        m.v.error = read_error;
+    }
+    let mut last = Instant::now() - Duration::from_secs(1);
+    let mut prev = String::new();
+    let mut previous_role = String::new();
+    let mut can_switch = false;
+    loop {
+        let interval = if m.session.is_some() {
+            2
+        } else if m.v.config.enabled {
+            40
+        } else {
+            1000
+        };
+        match rx.recv_timeout(Duration::from_millis(interval)) {
+            Ok(Action::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                m.close(false);
+                break;
+            }
+            Ok(a) => {
+                if let Err(e) = m.action(a) {
+                    m.v.error = e
+                }
+            }
+            _ => {}
+        }
+        if let Err(e) = m.poll() {
+            m.v.error = e;
+        }
+        let v = &mut m.v;
+        let name = v.peer.as_ref().map(|p| p.name.as_str()).unwrap_or("");
+        let status = match (v.config.enabled, v.phase.as_str(), v.role.as_str()) {
+            (false, _, _) => "键鼠共享已关闭".into(),
+            (_, "connecting" | "auth", _) => "正在建立加密连接".into(),
+            (_, "pair", _) => format!("等待与 {name} 配对"),
+            (_, "connected", "sending") => format!("正在控制 {name}"),
+            (_, "connected", "receiving") => format!("正在被 {name} 控制"),
+            (_, "connected", "pending") => "等待对方接受控制".into(),
+            (_, "connected", _) => format!("已连接 {name} · 本机控制"),
+            _ if m.listeners.is_empty() => "服务不可用".into(),
+            _ => "正在查找附近设备".into(),
+        };
+        let enabled =
+            v.ready && v.remote_ready && (v.local.allows(v.remote) || v.role == "receiving");
+        let changed = prev != status || enabled != can_switch;
+        can_switch = enabled;
+        if changed || last.elapsed() >= Duration::from_millis(100) {
+            v.status = status.clone();
+            *view.lock().unwrap() = v.clone();
+            last = Instant::now();
+            if changed {
+                prev = status.clone();
+                let show = v.phase == "pair"
+                    || v.phase == "connected" && v.role == "local" && previous_role.is_empty();
+                previous_role = v.role.clone();
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if show {
+                        open(&handle);
+                    }
+                    if let Some(tray) = handle.tray_by_id("main") {
+                        if let Ok(menu) = crate::build_menu(&handle) {
+                            let _ = tray.set_menu(Some(menu));
+                        }
+                        let _ = tray.set_tooltip(Some(status));
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Node(Session, View, PathBuf);
+    impl Node {
+        fn confirm(&mut self, remember: bool) {
+            let token = self.1.token.clone();
+            self.0.confirm(&mut self.1, token, remember).unwrap()
+        }
+        fn tick(&mut self) -> Result<(), String> {
+            self.0.tick(&mut self.1, &self.2)
+        }
+        fn input(&self, i: Input) -> bool {
+            self.0.control.as_ref().unwrap().simulate(i)
+        }
+        fn verify(&self) {
+            for k in [41, 44] {
+                for key in [224, 226, k] {
+                    self.input(Input::Key(key, true));
+                }
+                for key in [k, 226, 224] {
+                    self.input(Input::Key(key, false));
+                }
+            }
+        }
+        fn toggle(&self) {
+            self.0.control.as_ref().unwrap().toggle()
+        }
+    }
+    impl Drop for Node {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.2);
+        }
+    }
+    fn setup(a: Config, b: Config, auto: bool, expected: String) -> Result<(Node, Node), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(err)?;
+        let addr = listener.local_addr().unwrap();
+        let cfg = b.clone();
+        let job = thread::spawn(move || {
+            handshake(
+                listener.accept().unwrap().0,
+                [7; 32],
+                Ipv4Addr::LOCALHOST,
+                false,
+                String::new(),
+                false,
+                cfg,
+            )
+        });
+        let left = handshake(
+            TcpStream::connect(addr).unwrap(),
+            [1; 32],
+            Ipv4Addr::LOCALHOST,
+            true,
+            expected,
+            auto,
+            a.clone(),
+        );
+        let right = job.join().unwrap();
+        let node = |e: Established, config: Config, key: Key| -> Result<Node, String> {
+            let mut v = View {
+                id: id(&public(key)),
+                config,
+                ..View::default()
+            };
+            let path = std::env::temp_dir().join(format!("datap-test-{}.json", id(&random()?)));
+            Ok(Node(Session::new(e, &mut v)?, v, path))
+        };
+        Ok((node(left?, a, [1; 32])?, node(right?, b, [7; 32])?))
+    }
+    fn pair() -> (Node, Node) {
+        setup(Config::default(), Config::default(), false, String::new()).unwrap()
+    }
+    fn pump(a: &mut Node, b: &mut Node) {
+        for _ in 0..12 {
+            a.tick().unwrap();
+            b.tick().unwrap();
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    fn connected() -> (Node, Node) {
+        let (mut a, mut b) = pair();
+        assert_eq!(a.1.code, b.1.code);
+        a.confirm(true);
+        pump(&mut a, &mut b);
+        assert!(a.0.control.is_none() && b.0.control.is_none());
+        b.confirm(true);
+        pump(&mut a, &mut b);
+        assert_eq!(a.1.phase, "connected");
+        assert_eq!(b.1.phase, "connected");
+        assert_eq!(a.1.side.flip(), b.1.side);
+        a.verify();
+        b.verify();
+        pump(&mut a, &mut b);
+        assert!(a.1.ready && b.1.ready && a.1.remote_ready && b.1.remote_ready);
+        (a, b)
+    }
+    #[test]
+    fn trust_and_revoke() {
+        let (a, b) = connected();
+        let ca = a.1.config.clone();
+        let cb = b.1.config.clone();
+        let expected = b.1.id.clone();
+        let (mut c, mut d) = setup(ca.clone(), cb.clone(), true, expected.clone()).unwrap();
+        pump(&mut c, &mut d);
+        assert_eq!(c.1.phase, "connected");
+        assert!(!c.1.ready);
+        assert!(setup(ca.clone(), Config::default(), true, expected).is_err());
+        assert!(setup(ca, cb, true, "wrong".into()).is_err());
+    }
+    #[test]
+    fn reject_and_expire() {
+        let (mut a, mut b) = pair();
+        assert!(a.0.confirm(&mut a.1, "stale".into(), true).is_err());
+        a.0.started -= Duration::from_secs(61);
+        assert!(a.tick().is_err());
+        assert!(a.1.config.trusted.is_empty());
+        a.0.close();
+        assert!((0..50).any(|_| {
+            thread::sleep(Duration::from_millis(2));
+            b.tick().is_err()
+        }));
+        assert!(b.1.config.trusted.is_empty());
+    }
+    #[test]
+    fn no_input_while_pairing() {
+        let (mut a, mut b) = pair();
+        a.0.ch.send(&Msg::Frame(1, 1, Input::Key(4, true))).unwrap();
+        thread::sleep(Duration::from_millis(15));
+        assert!(b.tick().is_err());
+        assert!(Control::recorded().is_empty());
+    }
+    #[test]
+    fn both_directions_and_recovery() {
+        let (mut a, mut b) = connected();
+        a.toggle();
+        pump(&mut a, &mut b);
+        assert_eq!(a.1.role, "sending");
+        assert_eq!(b.1.role, "receiving");
+        for input in [
+            Input::Move(25, 12),
+            Input::Scroll(2, -4),
+            Input::Key(225, true),
+            Input::Button(0, true),
+        ] {
+            assert!(a.input(input))
+        }
+        pump(&mut a, &mut b);
+        assert!(!b.input(Input::Move(1, 0)));
+        pump(&mut a, &mut b);
+        assert_eq!(a.1.role, "local");
+        assert_eq!(b.1.role, "local");
+        let log = Control::recorded();
+        assert!(log.ends_with(&[Input::Key(225, false), Input::Button(0, false)]));
+        b.toggle();
+        pump(&mut a, &mut b);
+        assert_eq!(b.1.role, "local", "原控制端仍有物理按键按下，必须拒绝");
+        a.input(Input::Key(225, false));
+        a.input(Input::Button(0, false));
+        b.toggle();
+        pump(&mut a, &mut b);
+        assert_eq!(b.1.role, "sending");
+        b.input(Input::Key(4, true));
+        pump(&mut a, &mut b);
+        a.0.last -= Duration::from_secs(2);
+        assert!(a.tick().is_err());
+        drop(a);
+        assert!(Control::recorded().contains(&Input::Key(4, false)));
+    }
+    #[test]
+    fn simultaneous_requests() {
+        let (mut a, mut b) = connected();
+        a.toggle();
+        b.toggle();
+        pump(&mut a, &mut b);
+        assert_ne!(a.1.role, b.1.role);
+        assert!(matches!(
+            (a.1.role.as_str(), b.1.role.as_str()),
+            ("receiving", "sending") | ("sending", "receiving")
+        ));
+    }
+    #[test]
+    fn permissions_and_sequences() {
+        let (mut a, mut b) = connected();
+        b.1.local = Mode::Send;
+        pump(&mut a, &mut b);
+        a.toggle();
+        pump(&mut a, &mut b);
+        assert_eq!(a.1.role, "local");
+        b.toggle();
+        pump(&mut a, &mut b);
+        assert_eq!(a.1.role, "receiving");
+        let sid = 2 + u64::from(b.1.id < a.1.id);
+        b.0.ch
+            .send(&Msg::Frame(sid + 2, 1, Input::Key(4, true)))
+            .unwrap();
+        pump(&mut a, &mut b);
+        assert!(!Control::recorded().contains(&Input::Key(4, true)));
+        b.0.ch
+            .send(&Msg::Frame(sid, 2, Input::Key(4, true)))
+            .unwrap();
+        thread::sleep(Duration::from_millis(15));
+        assert!(a.tick().is_err());
+    }
+
+    #[test]
+    fn heartbeat_and_layout() {
+        let (mut a, mut b) = connected();
+        a.0.layout(&mut a.1, &a.2, Side::Bottom).unwrap();
+        a.0.ch.send(&Msg::Layout(Side::Top)).unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1300) {
+            pump(&mut a, &mut b);
+        }
+        assert_eq!(b.1.side, Side::Top);
+        assert_eq!(b.1.config.trusted[0].side, Side::Top);
+        assert!(a.0.last.elapsed() < Duration::from_millis(500));
+        assert!(b.0.last.elapsed() < Duration::from_millis(500));
+    }
+    #[test]
+    fn ephemeral_and_state_mismatch() {
+        let (mut a, mut b) = pair();
+        a.confirm(false);
+        b.confirm(false);
+        pump(&mut a, &mut b);
+        assert!(a.1.config.trusted.is_empty() && !a.2.exists());
+        a.verify();
+        b.verify();
+        pump(&mut a, &mut b);
+        a.toggle();
+        pump(&mut a, &mut b);
+        let sid = 2 + u64::from(a.1.id < b.1.id);
+        a.0.ch.send(&Msg::State(sid, 0, [0; 32], 1)).unwrap();
+        pump(&mut a, &mut b);
+        assert_eq!(a.1.role, "local");
+        assert_eq!(b.1.role, "local");
+    }
+}

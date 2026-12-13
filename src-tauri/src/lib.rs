@@ -1,19 +1,15 @@
+mod link;
+mod input;
 mod updates;
 
 use std::{
     collections::HashMap,
     fs,
     path::{Component, Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, RecvTimeoutError},
-        Mutex,
-    },
-    time::{Duration, Instant},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use rdev::{listen, Button, EventType, Key};
 use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, Submenu},
@@ -25,22 +21,9 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_window_state::{StateFlags, WindowExt as WindowStateExt};
 
-#[cfg(target_os = "macos")]
-#[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGPreflightListenEventAccess() -> bool;
-}
-
 #[tauri::command]
 fn check_input_permission() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        unsafe { CGPreflightListenEventAccess() }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        true
-    }
+    input::has_permission()
 }
 
 #[tauri::command]
@@ -75,28 +58,11 @@ const SIZE_PRESETS: &[(&str, &str, u32)] = &[
 const MAX_IMG: u64 = 4 * 1024 * 1024; // 单张上限
 const MAX_TOTAL: u64 = 24 * 1024 * 1024; // 整个宠物包上限
 const MAX_KEY_FRAMES: usize = 16;
-const MOUSE_INTERVAL: Duration = Duration::from_millis(25); // ≈40Hz，顺滑追踪桌面鼠标
 
 /// 托盘「跟随键鼠」
 static LISTENING: AtomicBool = AtomicBool::new(true);
 /// 窗口被隐藏
 static HIDDEN: AtomicBool = AtomicBool::new(false);
-/// 监听启动失败的原因（前端启动时查询，避免错过早期事件）
-static LISTEN_ERROR: Mutex<Option<String>> = Mutex::new(None);
-
-#[derive(Clone, Serialize)]
-struct MousePayload {
-    x: f64,
-    y: f64,
-    nx: f64,
-    ny: f64,
-}
-
-#[derive(Clone, Serialize)]
-struct MouseBtnPayload {
-    button: &'static str,
-    down: bool,
-}
 
 // ---------- 宠物 manifest（强类型解析 + 校验，兼容经典姿态包与桌面视角包） ----------
 #[derive(Serialize, Deserialize)]
@@ -210,220 +176,9 @@ struct LoadedPet {
     images: HashMap<String, String>,
 }
 
-// ---------- 全局键鼠监听 ----------
-enum Input {
-    KeyDown(&'static str),
-    KeyUp(&'static str),
-    Move(f64, f64),
-    MouseBtn(&'static str, bool),
-}
-
-/// 将物理按键映射为前端小键盘的键位 ID（仅实时透传给本地窗口渲染按键动画，不存储不上传）
-fn key_id(k: Key) -> &'static str {
-    match k {
-        Key::Escape => "Escape",
-        Key::BackQuote => "BackQuote",
-        Key::Num1 => "Num1",
-        Key::Num2 => "Num2",
-        Key::Num3 => "Num3",
-        Key::Num4 => "Num4",
-        Key::Num5 => "Num5",
-        Key::Num6 => "Num6",
-        Key::Num7 => "Num7",
-        Key::Num8 => "Num8",
-        Key::Num9 => "Num9",
-        Key::Num0 => "Num0",
-        Key::Minus => "Minus",
-        Key::Equal => "Equal",
-        Key::Backspace => "Backspace",
-        Key::Tab => "Tab",
-        Key::KeyQ => "KeyQ",
-        Key::KeyW => "KeyW",
-        Key::KeyE => "KeyE",
-        Key::KeyR => "KeyR",
-        Key::KeyT => "KeyT",
-        Key::KeyY => "KeyY",
-        Key::KeyU => "KeyU",
-        Key::KeyI => "KeyI",
-        Key::KeyO => "KeyO",
-        Key::KeyP => "KeyP",
-        Key::LeftBracket => "LeftBracket",
-        Key::RightBracket => "RightBracket",
-        Key::BackSlash => "BackSlash",
-        Key::CapsLock => "CapsLock",
-        Key::KeyA => "KeyA",
-        Key::KeyS => "KeyS",
-        Key::KeyD => "KeyD",
-        Key::KeyF => "KeyF",
-        Key::KeyG => "KeyG",
-        Key::KeyH => "KeyH",
-        Key::KeyJ => "KeyJ",
-        Key::KeyK => "KeyK",
-        Key::KeyL => "KeyL",
-        Key::SemiColon => "SemiColon",
-        Key::Quote => "Quote",
-        Key::Return => "Return",
-        Key::ShiftLeft => "ShiftLeft",
-        Key::KeyZ => "KeyZ",
-        Key::KeyX => "KeyX",
-        Key::KeyC => "KeyC",
-        Key::KeyV => "KeyV",
-        Key::KeyB => "KeyB",
-        Key::KeyN => "KeyN",
-        Key::KeyM => "KeyM",
-        Key::Comma => "Comma",
-        Key::Dot => "Dot",
-        Key::Slash => "Slash",
-        Key::ShiftRight => "ShiftRight",
-        Key::ControlLeft => "ControlLeft",
-        Key::Alt => "AltLeft",
-        Key::MetaLeft => "MetaLeft",
-        Key::Space => "Space",
-        Key::MetaRight => "MetaRight",
-        Key::AltGr => "AltRight",
-        Key::ControlRight => "ControlRight",
-        Key::UpArrow => "UpArrow",
-        Key::DownArrow => "DownArrow",
-        Key::LeftArrow => "LeftArrow",
-        Key::RightArrow => "RightArrow",
-        _ => "Other",
-    }
-}
-
-fn screen_bounds(app: &AppHandle) -> (f64, f64) {
-    if let Some(win) = app.get_webview_window("pet") {
-        if let Ok(Some(m)) = win.primary_monitor() {
-            let size = m.size();
-            #[cfg(target_os = "macos")]
-            {
-                let s = m.scale_factor();
-                return ((size.width as f64 / s).max(1.0), (size.height as f64 / s).max(1.0));
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                return ((size.width as f64).max(1.0), (size.height as f64).max(1.0));
-            }
-        }
-    }
-    (1440.0, 900.0)
-}
-
-fn set_listen_error(app: &AppHandle, msg: String) {
-    eprintln!("input listener stopped: {msg}");
-    if let Ok(mut g) = LISTEN_ERROR.lock() {
-        *g = Some(msg.clone());
-    }
-    let _ = app.emit_to("pet", "pet://listen-error", msg);
-}
-
-fn start_input_listener(app: AppHandle) {
-    let (tx, rx) = mpsc::channel::<Input>();
-    let (screen_w, screen_h) = screen_bounds(&app);
-
-    // 发送线程：鼠标限频到 ~40Hz，并在停止移动后补发最后一个位置
-    let emit_app = app.clone();
-    std::thread::spawn(move || {
-        let mut last_emit: Option<Instant> = None;
-        let mut pending: Option<(f64, f64)> = None;
-        loop {
-            let timeout = match (pending, last_emit) {
-                (Some(_), Some(t)) => MOUSE_INTERVAL.saturating_sub(t.elapsed()),
-                (Some(_), None) => Duration::ZERO,
-                (None, _) => Duration::from_secs(3600),
-            };
-            match rx.recv_timeout(timeout) {
-                Ok(Input::KeyDown(code)) => {
-                    let _ = emit_app.emit_to("pet", "pet://key-down", code);
-                    let _ = emit_app.emit_to("pet", "pet://key", ());
-                }
-                Ok(Input::KeyUp(code)) => {
-                    let _ = emit_app.emit_to("pet", "pet://key-up", code);
-                }
-                Ok(Input::MouseBtn(button, down)) => {
-                    let _ = emit_app.emit_to("pet", "pet://mouse-btn", MouseBtnPayload { button, down });
-                }
-                Ok(Input::Move(x, y)) => pending = Some((x, y)),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-            if let Some((x, y)) = pending {
-                if last_emit.map_or(true, |t| t.elapsed() >= MOUSE_INTERVAL) {
-                    last_emit = Some(Instant::now());
-                    pending = None;
-                    let nx = (x / screen_w).clamp(0.0, 1.0);
-                    let ny = (y / screen_h).clamp(0.0, 1.0);
-                    let _ = emit_app.emit_to("pet", "pet://mouse", MousePayload { x, y, nx, ny });
-                }
-            }
-        }
-    });
-
-    // 钩子线程：回调里只做判断和投递，不做序列化、不碰 WebView
-    std::thread::spawn(move || {
-        // 记录当前按下的键及其时间戳；超过 3 秒未收到松开事件则自动过期，避免漏发 KeyRelease 导致卡键
-        let mut down: Vec<(Key, Instant)> = Vec::new();
-        let result = listen(move |event| {
-            let now = Instant::now();
-            if let EventType::KeyRelease(k) = event.event_type {
-                down.retain(|(d, _)| *d != k);
-                if LISTENING.load(Ordering::Relaxed) && !HIDDEN.load(Ordering::Relaxed) {
-                    let _ = tx.send(Input::KeyUp(key_id(k)));
-                }
-                return;
-            }
-            if !LISTENING.load(Ordering::Relaxed) || HIDDEN.load(Ordering::Relaxed) {
-                return;
-            }
-            match event.event_type {
-                EventType::KeyPress(k) => {
-                    down.retain(|(d, t)| {
-                        let keep = now.duration_since(*t) < Duration::from_secs(3);
-                        if !keep {
-                            let _ = tx.send(Input::KeyUp(key_id(*d)));
-                        }
-                        keep
-                    });
-                    if !down.iter().any(|(d, _)| *d == k) {
-                        if down.len() >= 16 {
-                            for (d, _) in down.drain(..) {
-                                let _ = tx.send(Input::KeyUp(key_id(d)));
-                            }
-                        }
-                        down.push((k, now));
-                        let _ = tx.send(Input::KeyDown(key_id(k)));
-                    }
-                }
-                EventType::MouseMove { x, y } => {
-                    let _ = tx.send(Input::Move(x, y));
-                }
-                EventType::ButtonPress(b) => {
-                    let btn = match b {
-                        Button::Left => "left",
-                        Button::Right => "right",
-                        _ => "other",
-                    };
-                    let _ = tx.send(Input::MouseBtn(btn, true));
-                }
-                EventType::ButtonRelease(b) => {
-                    let btn = match b {
-                        Button::Left => "left",
-                        Button::Right => "right",
-                        _ => "other",
-                    };
-                    let _ = tx.send(Input::MouseBtn(btn, false));
-                }
-                _ => {}
-            }
-        });
-        if let Err(e) = result {
-            set_listen_error(&app, format!("{e:?}"));
-        }
-    });
-}
-
 #[tauri::command]
 fn listener_error() -> Option<String> {
-    LISTEN_ERROR.lock().ok().and_then(|g| g.clone())
+    input::listener_error()
 }
 
 // ---------- 宠物文件夹 ----------
@@ -682,7 +437,18 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let perm = MenuItem::with_id(app, "perm", "输入监控授权指引…", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
 
+    let (enabled, status, can_switch) = app.state::<link::Link>().menu();
+    let devices = MenuItem::with_id(app, "devices", "设备互联…", true, None::<&str>)?;
+    let sharing = CheckMenuItem::with_id(app, "sharing", "键鼠共享", true, enabled, None::<&str>)?;
+    let connection = MenuItem::with_id(app, "connection", status, true, None::<&str>)?;
+    let switch = MenuItem::with_id(
+        app, "switch-device", "切换控制设备", can_switch, None::<&str>,
+    )?;
     let mut items: Vec<&dyn IsMenuItem<Wry>> = vec![
+        &devices,
+        &sharing,
+        &connection,
+        &switch,
         &toggle,
         &listen_item,
         &size_menu,
@@ -701,6 +467,16 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
 
 fn on_menu(app: &AppHandle, id: &str) {
     match id {
+        "devices" | "connection" => link::open(app),
+        "sharing" => {
+            let link = app.state::<link::Link>();
+            let on = !link.menu().0;
+            link.send(link::Action::Enable { on });
+            if on {
+                link::open(app);
+            }
+        }
+        "switch-device" => app.state::<link::Link>().send(link::Action::Toggle),
         "quit" => {
             if app.get_webview_window("wizard").is_some() {
                 open_wizard_window(app);
@@ -876,6 +652,8 @@ pub fn run() {
             updates::update_status,
             updates::check_updates,
             updates::download_update,
+            link::link_action,
+            link::link_status,
             updates::install_update
         ])
         .setup(move |app| {
@@ -903,10 +681,16 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 updates::check(update_app).await;
             });
+            link::start(app.handle())?;
             build_tray(app.handle())?;
-            start_input_listener(app.handle().clone());
+            input::start(app.handle().clone());
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<link::Link>().shutdown();
+            }
+        });
 }

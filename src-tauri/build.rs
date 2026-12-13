@@ -1,6 +1,8 @@
 fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
+            "link_action",
+            "link_status",
             "load_pet",
             "save_pet_pack",
             "listener_error",
