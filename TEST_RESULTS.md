@@ -193,3 +193,9 @@ macOS 上用非阻塞连接和延迟首包复现了接收端错误 35、发起�
 - Rust 全目标测试包含回环 mDNS，库测试 29 项、示例测试 1 项全部通过。Clippy 严格检查及 Windows x64 的 cargo xwin check 通过。
 - 本机临时程序直接使用项目的发现模块。占用 UDP 47321 时 mDNS 仍能启动，连续 3 轮释放和重新绑定成功。使用模拟的同网段接口信息向本机投递两条相同的 UDP 公告，轮询后仅保留一条记录。
 - 待双机复测。Mac 和 Windows 都安装含此改动的版本，分别测试单端刷新、双方轮流发起手动连接、仅 UDP 可用时发现设备、关闭共享后设备消失。观察至少 20 秒，确认重复公告不产生重复设备。尚未确认原网络中 mDNS 公告缺失的具体原因。
+
+### 2026-12-14 · 心跳中断时恢复本机控制
+
+- `pnpm build`、`pnpm test:release` 通过（11 项）；`cargo test --offline --locked --manifest-path src-tauri/Cargo.toml --all-targets -- --include-ignored` 通过（32 个库测试和 1 个示例测试）。覆盖迟到及过期 Pong、远程输入释放、心跳恢复后不重新验证即可切换，以及配对窗口只在新配对时显示。
+- `cargo clippy --offline --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` 退出码为 0；构建报告第三方依赖 `block 0.1.6` 的未来兼容性 warning。改动的 Rust 文件 rustfmt 检查通过。
+- 本机回归通过；尚未在两台真实设备上验证网络中断、恢复和控制切换。

@@ -79,12 +79,16 @@ fn handshake(
         outgoing,
     })
 }
+const PING_INTERVAL: Duration = Duration::from_millis(250);
+const RELEASE_AFTER: Duration = Duration::from_secs(1);
+const DISCONNECT_AFTER: Duration = Duration::from_secs(3);
+
 struct Session {
     ch: Channel,
     started: Instant,
     last: Instant,
     ping: Instant,
-    waiting: u64,
+    probes: std::collections::VecDeque<(u64, Instant)>,
     local: bool,
     remote: bool,
     remember: bool,
@@ -116,7 +120,7 @@ impl Session {
             started: Instant::now(),
             last: Instant::now(),
             ping: Instant::now(),
-            waiting: 0,
+            probes: std::collections::VecDeque::new(),
             local: e.auto,
             remote: e.auto,
             remember: false,
@@ -164,6 +168,17 @@ impl Session {
         }
         Ok(())
     }
+    fn acknowledge(&mut self, id: u64, now: Instant) -> Option<u64> {
+        let pos = self.probes.iter().position(|(n, _)| *n == id)?;
+        let age = now.duration_since(self.probes[pos].1);
+        if age >= DISCONNECT_AFTER {
+            return None;
+        }
+        // Retire earlier probes too, so stale replies cannot extend the session.
+        self.probes.drain(..=pos);
+        self.last = now;
+        Some(age.as_millis() as u64)
+    }
     fn tick(&mut self, v: &mut View, path: &PathBuf) -> Result<(), String> {
         let elapsed = self.started.elapsed();
         if self.control.is_none() {
@@ -172,14 +187,30 @@ impl Session {
                 return Err("配对已超时".into());
             }
         }
-        if self.last.elapsed() >= Duration::from_secs(1) {
+        let silence = self.last.elapsed();
+        if silence >= DISCONNECT_AFTER {
             return Err("心跳超时，已恢复本机控制".into());
         }
         let mut out = vec![];
-        if self.ping.elapsed() >= Duration::from_millis(250) {
+        let was_paused = v.heartbeat_paused;
+        let pause_input = silence >= RELEASE_AFTER;
+        v.heartbeat_paused = pause_input;
+        if v.heartbeat_paused && !was_paused {
+            if let Some(c) = self.control.as_mut() {
+                if let Some(m) = c.release() {
+                    out.push(m)
+                }
+                c.pause();
+            }
+        }
+        if self.ping.elapsed() >= PING_INTERVAL {
             self.ping = Instant::now();
-            self.waiting = elapsed.as_millis() as u64;
-            out.push(Msg::Ping(self.waiting));
+            let id = elapsed.as_millis() as u64;
+            self.probes.push_back((id, self.ping));
+            while self.probes.len() > 16 {
+                self.probes.pop_front();
+            }
+            out.push(Msg::Ping(id));
         }
         if self.local && self.remote && !self.ready_sent {
             self.ready_sent = true;
@@ -190,11 +221,12 @@ impl Session {
             match msg {
                 Msg::Disconnect => return Err("对方已断开".into()),
                 Msg::Ping(n) => out.push(Msg::Pong(n)),
-                Msg::Pong(n) if n == self.waiting => {
-                    self.last = Instant::now();
-                    v.rtt = self.started.elapsed().as_millis() as u64 - n
+                Msg::Pong(n) => {
+                    if let Some(rtt) = self.acknowledge(n, Instant::now()) {
+                        v.heartbeat_paused = false;
+                        v.rtt = rtt;
+                    }
                 }
-                Msg::Pong(_) => {}
                 Msg::Confirm if !self.remote && self.control.is_none() => {
                     self.remote = true;
                     if self.local && !self.ready_sent {
@@ -239,6 +271,9 @@ impl Session {
                     }
                 }
                 Msg::Layout(side) if self.control.is_some() => self.layout(v, path, side)?,
+                // Do not accept a queued request in the batch that restored the heartbeat.
+                Msg::Request(id, _, ratio, _) if pause_input => out.push(Msg::Release(id, ratio)),
+                Msg::Frame(..) | Msg::State(..) | Msg::Accept(_) if pause_input => {}
                 other => self
                     .control
                     .as_mut()
@@ -247,7 +282,7 @@ impl Session {
             }
         }
         if let Some(c) = &mut self.control {
-            c.tick(v, &mut out)?;
+            c.tick(v, &mut out, !v.heartbeat_paused)?;
         }
         for msg in out {
             self.ch.send(&msg)?;
@@ -321,6 +356,7 @@ impl ManagerState {
         v.role.clear();
         v.ready = false;
         v.remote_ready = false;
+        v.heartbeat_paused = false;
         v.verified = 0;
         v.hook.clear();
         v.rtt = 0;
@@ -622,6 +658,10 @@ impl ManagerState {
         Ok(())
     }
 }
+fn entering_pair(was_pairing: bool, phase: &str) -> bool {
+    !was_pairing && phase == "pair"
+}
+
 pub fn run(
     app: AppHandle,
     v: View,
@@ -651,7 +691,7 @@ pub fn run(
     }
     let mut last = Instant::now() - Duration::from_secs(1);
     let mut prev = String::new();
-    let mut previous_role = String::new();
+    let mut was_pairing = false;
     let mut can_switch = false;
     loop {
         let interval = if m.session.is_some() {
@@ -679,6 +719,7 @@ pub fn run(
         let v = &mut m.v;
         let name = v.peer.as_ref().map(|p| p.name.as_str()).unwrap_or("");
         let status = match (v.config.enabled, v.phase.as_str(), v.role.as_str()) {
+            (_, _, _) if v.heartbeat_paused => "心跳延迟，已恢复本机控制".into(),
             (false, _, _) => "键鼠共享已关闭".into(),
             (_, "connecting" | "auth", _) => "正在建立加密连接".into(),
             (_, "pair", _) => format!("等待与 {name} 配对"),
@@ -689,9 +730,13 @@ pub fn run(
             _ if m.listeners.is_empty() => "服务不可用".into(),
             _ => "正在查找附近设备".into(),
         };
-        let enabled =
-            v.ready && v.remote_ready && (v.local.allows(v.remote) || v.role == "receiving");
-        let changed = prev != status || enabled != can_switch;
+        let enabled = !v.heartbeat_paused
+            && v.ready
+            && v.remote_ready
+            && (v.local.allows(v.remote) || v.role == "receiving");
+        let show = entering_pair(was_pairing, &v.phase);
+        was_pairing = v.phase == "pair";
+        let changed = show || prev != status || enabled != can_switch;
         can_switch = enabled;
         if changed || last.elapsed() >= Duration::from_millis(100) {
             v.status = status.clone();
@@ -699,9 +744,6 @@ pub fn run(
             last = Instant::now();
             if changed {
                 prev = status.clone();
-                let show = v.phase == "pair"
-                    || v.phase == "connected" && v.role == "local" && previous_role.is_empty();
-                previous_role = v.role.clone();
                 let handle = app.clone();
                 let _ = app.run_on_main_thread(move || {
                     if show {
@@ -1052,8 +1094,9 @@ mod tests {
         b.input(Input::Key(4, true));
         pump(&mut a, &mut b);
         a.0.last -= Duration::from_secs(2);
-        assert!(a.tick().is_err());
-        drop(a);
+        assert!(a.tick().is_ok());
+        assert!(a.1.heartbeat_paused);
+        assert_eq!(a.1.role, "local");
         assert!(Control::recorded().contains(&Input::Key(4, false)));
     }
     #[test]
@@ -1105,6 +1148,57 @@ mod tests {
         assert_eq!(b.1.config.trusted[0].side, Side::Top);
         assert!(a.0.last.elapsed() < Duration::from_millis(500));
         assert!(b.0.last.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn heartbeat_matches_delayed_replies_once() {
+        let (mut a, _b) = connected();
+        let now = Instant::now();
+        a.0.probes = std::collections::VecDeque::from([
+            (1, now - DISCONNECT_AFTER),
+            (2, now - Duration::from_millis(700)),
+            (3, now - Duration::from_millis(400)),
+            (4, now - Duration::from_millis(150)),
+        ]);
+        assert_eq!(a.0.acknowledge(1, now), None);
+        assert_eq!(a.0.acknowledge(3, now), Some(400));
+        for id in [2, 3, 5] {
+            assert_eq!(a.0.acknowledge(id, now + PING_INTERVAL), None);
+        }
+        assert_eq!(a.0.last, now);
+        assert_eq!(a.0.acknowledge(4, now + PING_INTERVAL), Some(400));
+    }
+
+    #[test]
+    fn heartbeat_pause_recovers_without_reverification() {
+        let (mut a, mut b) = connected();
+        a.0.last = Instant::now() - RELEASE_AFTER;
+        a.0.ping = Instant::now() - PING_INTERVAL;
+        a.tick().unwrap();
+        assert!(a.1.heartbeat_paused);
+        a.toggle();
+        a.tick().unwrap();
+        assert_eq!(a.1.role, "local");
+        // B receives a real probe and returns its encrypted Pong on loopback.
+        pump(&mut a, &mut b);
+        assert!(!a.1.heartbeat_paused);
+        assert_eq!(a.1.role, "local");
+        assert_eq!(a.1.verified, 3);
+        assert!(a.1.ready && a.1.remote_ready);
+        a.toggle();
+        pump(&mut a, &mut b);
+        assert_eq!(a.1.role, "sending");
+        a.0.last = Instant::now() - DISCONNECT_AFTER;
+        assert_eq!(a.tick().unwrap_err(), "心跳超时，已恢复本机控制");
+    }
+
+    #[test]
+    fn only_new_pairing_prompts_open_the_window() {
+        for phase in ["idle", "connecting", "auth", "connected"] {
+            assert!(!entering_pair(false, phase));
+        }
+        assert!(entering_pair(false, "pair"));
+        assert!(!entering_pair(true, "pair"));
     }
     #[test]
     fn ephemeral_and_state_mismatch() {

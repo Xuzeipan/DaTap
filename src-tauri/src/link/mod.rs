@@ -156,6 +156,7 @@ pub(crate) struct View {
     local: Mode,
     ready: bool,
     remote_ready: bool,
+    heartbeat_paused: bool,
     verified: u8,
     hook: String,
     role: String,
@@ -196,7 +197,8 @@ impl Link {
         (
             v.config.enabled,
             v.status.clone(),
-            v.ready
+            !v.heartbeat_paused
+                && v.ready
                 && v.remote_ready
                 && v.phase == "connected"
                 && (v.local.allows(v.remote) || v.role == "receiving"),
