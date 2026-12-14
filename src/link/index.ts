@@ -30,6 +30,7 @@ type View = {
   remaining: number;
   confirmed: boolean;
   rtt: number;
+  heartbeat_paused: boolean;
   side: string;
   remote: Mode;
   local: Mode;
@@ -264,23 +265,25 @@ function render(v: View) {
     field('confirm').disabled = field('trust').disabled = v.confirmed;
     text('confirm', v.confirmed ? '等待对方确认' : '数字一致，确认配对');
     text('security', '已加密  ·  ' + direction);
-    text('latency', '往返 ' + v.rtt + ' ms');
+    text('latency', v.heartbeat_paused ? '等待心跳响应' : '往返 ' + v.rtt + ' ms');
     if (!dragging) $('board').dataset.side = v.side;
     field('side').value = v.side;
     text('other', v.peer.name);
     text('local', o.name + ' · 本机');
     const active = ['sending', 'receiving'].includes(v.role);
-    field('switch').disabled = !active && (!v.ready || !v.remote_ready || !sendAllowed);
+    field('switch').disabled = v.heartbeat_paused || (!active && (!v.ready || !v.remote_ready || !sendAllowed));
     text('switch', active ? '恢复本机' : '切换控制');
     text(
       'ready',
       v.hook
         ? '需要系统权限'
-        : !v.ready
-          ? '请在本机依次按下两个快捷键'
-          : !v.remote_ready
-            ? '等待对方验证快捷键'
-            : v.status,
+        : v.heartbeat_paused
+          ? '网络恢复后可重新切换控制'
+          : !v.ready
+            ? '请在本机依次按下两个快捷键'
+            : !v.remote_ready
+              ? '等待对方验证快捷键'
+              : v.status,
     );
     const mark = (n: number) => (v.verified & n ? '✓ ' : '');
     text('verify', mark(1) + '退出 ' + chord(o.escape) + '　' + mark(2) + '切换 ' + chord(o.switch));

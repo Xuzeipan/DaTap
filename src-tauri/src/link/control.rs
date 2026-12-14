@@ -245,6 +245,12 @@ impl Drop for Control {
     }
 }
 impl Control {
+    pub fn pause(&mut self) {
+        let mut c = self.cap.lock().unwrap();
+        c.armed = false;
+        c.queue.clear();
+        c.toggle = None;
+    }
     pub fn new(v: &View) -> Self {
         let size = platform::size();
         let cap = Arc::new(Mutex::new(Capture::new(
@@ -344,7 +350,12 @@ impl Control {
         self.reset(None);
         r
     }
-    pub fn tick(&mut self, v: &mut View, out: &mut Vec<Msg>) -> Result<(), String> {
+    pub fn tick(
+        &mut self,
+        v: &mut View,
+        out: &mut Vec<Msg>,
+        may_switch: bool,
+    ) -> Result<(), String> {
         let o = &v.config.options;
         if self.last_check.elapsed() >= Duration::from_millis(200) {
             self.last_check = Instant::now();
@@ -385,7 +396,7 @@ impl Control {
         }
         let both = v.ready && self.remote_ready;
         let allowed = both && v.local.allows(v.remote);
-        c.armed = allowed && self.role == Role::Local;
+        c.armed = may_switch && allowed && self.role == Role::Local;
         if c.overflow {
             return Err("输入队列拥塞，已恢复本地控制".into());
         }
@@ -403,7 +414,12 @@ impl Control {
                 out.push(msg)
             }
             self.side = v.side;
-        } else if self.role == Role::Local && allowed && c.physical.is_empty() && c.buttons == 0 {
+        } else if may_switch
+            && self.role == Role::Local
+            && allowed
+            && c.physical.is_empty()
+            && c.buttons == 0
+        {
             if let Some(r) = c.toggle.take() {
                 self.serial += 1;
                 let id = self.serial * 2 + u64::from(v.id < v.peer.as_ref().unwrap().id);
