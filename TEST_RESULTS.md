@@ -185,3 +185,11 @@ cargo test --locked --all-targets -- --include-ignored --nocapture
 - **验收方式** 使用本机 TCP 回环连接，分别控制登记前、登记后和超时三个时序。检查对端能观察到关闭、旧线程退出且不能产生新会话。随后验证新连接能正常完成握手并继续通信。
 
 **结果**　macOS 本机执行 `cargo test --offline --locked --manifest-path src-tauri/Cargo.toml --all-targets -- --include-ignored`，27 项全部通过。新增 4 项回归测试覆盖登记前后取消、连续 8 次超时、取消后重新连接与加密消息收发。超时测试回拨连接起始时间，使用真实 TCP 连接，检查对端读到 EOF 且工作线程释放最后一个共享引用。`cargo clippy --offline --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` 退出码为 0，有 1 条 warning。修改文件 `manager.rs` 单独运行 rustfmt 检查通过；crate 级 `cargo fmt --check` 仍会报告 `lib.rs` 中与本次修复无关的既有格式差异。尚未双机实测。
+
+### 2026-12-14 · dev 分支设备发现和手动连接回归
+
+macOS 上用非阻塞连接和延迟首包复现了接收端错误 35、发起端提前读到 EOF。恢复阻塞握手后，本机独立实验连续 5 次完成加密通信，首包延迟 50 毫秒，后续消息延迟 250 毫秒。
+
+- Rust 全目标测试包含回环 mDNS，库测试 29 项、示例测试 1 项全部通过。Clippy 严格检查及 Windows x64 的 cargo xwin check 通过。
+- 本机临时程序直接使用项目的发现模块。占用 UDP 47321 时 mDNS 仍能启动，连续 3 轮释放和重新绑定成功。使用模拟的同网段接口信息向本机投递两条相同的 UDP 公告，轮询后仅保留一条记录。
+- 待双机复测。Mac 和 Windows 都安装含此改动的版本，分别测试单端刷新、双方轮流发起手动连接、仅 UDP 可用时发现设备、关闭共享后设备消失。观察至少 20 秒，确认重复公告不产生重复设备。尚未确认原网络中 mDNS 公告缺失的具体原因。

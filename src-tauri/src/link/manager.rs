@@ -405,7 +405,7 @@ impl ManagerState {
                 let stream = match stream {
                     Some(s) => s,
                     None => TcpStream::connect_timeout(&(ip, PORT).into(), Duration::from_secs(2))
-                        .map_err(|e| format!("无法连接 {ip}，请检查共享、网络和防火墙。{e}"))?,
+                        .map_err(|e| format!("无法连接 {ip}，{}", transport_err(e)))?,
                 };
                 let registered = stream.try_clone().map_err(err)?;
                 handle.lock().unwrap().register(registered)?;
@@ -523,7 +523,7 @@ impl ManagerState {
                 return self.network();
             }
         }
-        if let Some(d) = &self.discovery {
+        if let Some(d) = &mut self.discovery {
             let old = self.v.nearby.len();
             d.poll(&self.lan, &mut self.v);
             if self.v.nearby.len() > old
