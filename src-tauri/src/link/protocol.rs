@@ -57,18 +57,34 @@ fn write(stream: &mut TcpStream, buf: &[u8]) -> Result<(), String> {
     let mut data = [0u8; LIMIT + 2];
     data[..2].copy_from_slice(&(buf.len() as u16).to_be_bytes());
     data[2..buf.len() + 2].copy_from_slice(buf);
-    stream.write_all(&data[..buf.len() + 2]).map_err(err)
+    stream
+        .write_all(&data[..buf.len() + 2])
+        .map_err(transport_err)
 }
 fn read(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
     let mut head = [0; 2];
-    stream.read_exact(&mut head).map_err(err)?;
+    stream.read_exact(&mut head).map_err(transport_err)?;
     let n = u16::from_be_bytes(head) as usize;
     if !(16..=LIMIT).contains(&n) {
         return Err("无效帧长度或协议版本不匹配".into());
     }
     let mut data = vec![0; n];
-    stream.read_exact(&mut data).map_err(err)?;
+    stream.read_exact(&mut data).map_err(transport_err)?;
     Ok(data)
+}
+pub(super) fn transport_err(e: std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::ConnectionRefused => {
+            "连接被拒绝，请检查对方 DaTap 是否运行及防火墙设置".into()
+        }
+        std::io::ErrorKind::TimedOut => "连接或握手超时，请确认设备在同一局域网".into(),
+        std::io::ErrorKind::WouldBlock => "连接暂不可读，请重试".into(),
+        std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::UnexpectedEof => "连接中断或握手数据不完整".into(),
+        _ => format!("网络连接失败：{e}"),
+    }
 }
 pub struct Channel {
     pub stream: TcpStream,
@@ -126,6 +142,9 @@ impl Channel {
         Ok(msg)
     }
     pub fn connect(mut stream: TcpStream, private: &Key, initiator: bool) -> Result<Self, String> {
+        // accept() on a nonblocking listener may yield a nonblocking stream on macOS.
+        // Noise setup uses read_exact, so restore blocking mode before the handshake.
+        stream.set_nonblocking(false).map_err(err)?;
         stream.set_nodelay(true).map_err(err)?;
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -208,9 +227,6 @@ impl Channel {
             "{:06}",
             u64::from_be_bytes(digest[..8].try_into().unwrap()) % 1_000_000
         );
-        ch.stream
-            .set_read_timeout(Some(Duration::from_millis(150)))
-            .map_err(err)?;
         Ok(ch)
     }
 }
@@ -236,5 +252,21 @@ mod tests {
         assert_eq!(c.recv().unwrap(), Msg::Ready);
         assert_eq!(c.code.len(), 6);
         assert_eq!(c.code, join.join().unwrap());
+    }
+
+    #[test]
+    fn accepted_nonblocking_stream_handles_delayed_handshake() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let join = std::thread::spawn(move || {
+            let (accepted, _) = server.accept().unwrap();
+            accepted.set_nonblocking(true).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            Channel::connect(accepted, &[1; 32], false).unwrap().peer
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let c = Channel::connect(stream, &[2; 32], true).unwrap();
+        assert_eq!(c.peer, public([1; 32]));
+        assert_eq!(join.join().unwrap(), public([2; 32]));
     }
 }
