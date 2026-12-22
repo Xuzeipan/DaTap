@@ -37,6 +37,16 @@
         <span id="error" role="alert" class="grow"></span><button id="retry">重试</button>
       </article>
       <section id="home">
+        <article class="row">
+          <label for="route">连接方式</label>
+          <select id="route">
+            <option value="Lan">仅局域网</option>
+            <option value="Auto">自动选择（允许蓝牙）</option>
+            <option value="Bluetooth">仅蓝牙</option>
+          </select>
+          <small class="grow" id="radio"></small>
+          <button hidden id="pairBluetooth">连接附近的 Mac</button>
+        </article>
         <article class="row" id="self">
           <span class="dot"></span>
           <div class="grow"><strong id="name">本机</strong> <small>本机</small></div>
@@ -45,7 +55,7 @@
         <div id="off" class="empty">
           <img src="/pets/default/desk_idle.png" width="154" height="116" alt="" />
           <h2>用一套键鼠操作两台电脑</h2>
-          <p>将两台电脑接入同一局域网，在两端开启键鼠共享。<br />首次连接时，请在两块屏幕上核对配对码。</p>
+          <p>两端开启键鼠共享，选择同一局域网或允许蓝牙广播与扫描。<br />首次连接时，请在两块屏幕上核对配对码。</p>
           <button class="primary" id="enable">开启键鼠共享</button>
         </div>
         <div id="discover" hidden>
@@ -65,7 +75,7 @@
               autocomplete="off"
             /><button class="primary">连接</button>
           </form>
-          <p>找不到设备？请确认两端已开启共享，允许本地网络访问。Windows 请放行专用网络。</p>
+          <p id="lanHelp">找不到设备？请确认两端已开启共享，允许本地网络访问。Windows 请放行专用网络。</p>
         </div>
         <div id="waiting" class="empty" hidden>
           <h2>正在建立加密连接…</h2>

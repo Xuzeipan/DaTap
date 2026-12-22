@@ -17,7 +17,11 @@ type Options = {
   reverse: boolean;
 };
 type View = {
-  config: { enabled: boolean; options: Options; trusted: Trusted[] };
+  radio: string;
+  candidates: string[];
+  rate: number;
+  gap_ms: number;
+  config: { route: string; enabled: boolean; options: Options; trusted: Trusted[] };
   id: string;
   ips: string[];
   nearby: Peer[];
@@ -92,6 +96,8 @@ document
   .forEach((el) => (el.onclick = () => tab(el.dataset.tab!)));
 $('enable').onclick = () => send('Enable', { on: true });
 $('on').onchange = () => send('Enable', { on: field('on').checked });
+$('route').onchange = () => send('Route', { route: field('route').value });
+$('pairBluetooth').onclick = () => send('PairBluetooth', {id: ''});
 $('refresh').onclick = () => send('Refresh');
 $('retry').onclick = () => send('Retry');
 $('input').onclick = () => invoke('open_input_settings').catch((e) => notify(String(e)));
@@ -160,11 +166,18 @@ function button(label: string, fn: () => void) {
 function list(v: View, trusted: boolean) {
   const root = $(trusted ? 'records' : 'nearby');
   root.replaceChildren();
-  const peers = trusted ? v.config.trusted : v.nearby;
+  const peers = trusted ? v.config.trusted : [...v.nearby];
+  if (!trusted && v.phase === 'idle') {
+    for (const id of v.candidates) peers.push({
+      id, os: 'macos', ip: '0.0.0.0', compatible: true,
+      name: '附近的 Mac · ' + id.slice(-4).toUpperCase(),
+    });
+  }
+  if (!trusted && v.peer && !peers.some(p => p.id === v.peer?.id)) peers.push(v.peer);
   if (!peers.length) {
     const empty = document.createElement('p');
     empty.className = 'blank';
-    empty.textContent = trusted ? '配对时勾选信任后，设备会显示在这里。' : '正在查找同一局域网内的设备…';
+    empty.textContent = trusted ? '配对时勾选信任后，设备会显示在这里。' : v.config.route === 'Bluetooth' ? 'Mac 广播服务，Windows 发起连接。请在两端核对配对码。' : '正在查找附近设备…';
     root.append(empty);
   }
   for (const p of peers) {
@@ -179,14 +192,20 @@ function list(v: View, trusted: boolean) {
     const meta = document.createElement('p');
     meta.textContent = [
       platform(p),
-      near?.ip ?? p.ip,
-      current ? '当前设备' : near ? '在线' : '未发现',
+      (near?.ip ?? p.ip) === '0.0.0.0' ? '蓝牙' : '局域网 ' + (near?.ip ?? p.ip),
+      current ? '当前设备' : p.id.startsWith('ble-') ? '待核对配对码' : near ? '在线' : '未发现',
     ].join(' · ');
     info.append(title, meta);
     row.append(info);
     const compatible = near?.compatible !== false;
     const connect = button(compatible ? '连接' : '协议不兼容', () => {
       tab('home');
+      if (v.config.route === 'Bluetooth' || (near?.ip ?? p.ip) === '0.0.0.0') {
+        if (v.config.route === 'Lan') notify('请先允许蓝牙，或在附近设备中选择局域网地址');
+        else if (isMac) notify('请从 Windows 发起蓝牙连接');
+        else send('PairBluetooth', {id: p.id});
+        return;
+      }
       send('Connect', { id: p.id, ip: near?.ip ?? p.ip });
     });
     connect.disabled = !compatible || !v.config.enabled || v.phase !== 'idle';
@@ -229,7 +248,13 @@ function render(v: View) {
   field('on').checked = enabled;
   text('status', v.status);
   text('name', o.name);
-  text('ip', v.ips.join(' · ') || '暂无局域网地址');
+  const route = v.config.route;
+  if (document.activeElement !== $('route')) field('route').value = route;
+  show('manual', route !== 'Bluetooth');
+  show('lanHelp', route !== 'Bluetooth');
+  show('pairBluetooth', !isMac && enabled && route !== 'Lan' && v.phase === 'idle');
+  text('radio', route === 'Lan' ? '不使用蓝牙' : v.radio || '允许 Mac 广播、Windows 扫描');
+  text('ip', route === 'Bluetooth' ? '局域网已停用' : v.ips.join(' · ') || '暂无局域网地址');
   document.body.classList.toggle('enabled', enabled);
   text('error', v.error || v.hook);
   show('alert', !!(v.error || v.hook));
@@ -243,7 +268,7 @@ function render(v: View) {
     field('trust').checked = false;
   }
   const stamp = (s?: View) =>
-    JSON.stringify([s?.nearby, s?.config.trusted, s?.phase, s?.config.enabled, s?.peer?.id]);
+    JSON.stringify([s?.config.route, s?.candidates, s?.nearby, s?.config.trusted, s?.phase, s?.config.enabled, s?.peer?.id]);
   if (stamp(v) !== stamp(previous)) {
     list(v, true);
     list(v, false);
@@ -259,13 +284,14 @@ function render(v: View) {
         ? '仅允许对方控制本机'
         : '双方权限不匹配';
     text('who', v.peer.name + ' · ' + platform(v.peer));
-    text('direction', v.peer.ip + '  /  ' + direction);
+    text('direction', (v.peer.ip === '0.0.0.0' ? '蓝牙' : v.peer.ip) + '  /  ' + direction);
     text('code', v.code);
     text('time', '剩余 ' + v.remaining + ' 秒');
     field('confirm').disabled = field('trust').disabled = v.confirmed;
     text('confirm', v.confirmed ? '等待对方确认' : '数字一致，确认配对');
     text('security', '已加密  ·  ' + direction);
-    text('latency', v.heartbeat_paused ? '等待心跳响应' : '往返 ' + v.rtt + ' ms');
+    text('latency', v.heartbeat_paused ? '等待心跳响应' : '往返 ' + v.rtt + ' ms' +
+      (v.role === 'receiving' ? ' · 接收 ' + v.rate + ' 帧/秒 · 最大间隔 ' + v.gap_ms + ' ms' : ''));
     if (!dragging) $('board').dataset.side = v.side;
     field('side').value = v.side;
     text('other', v.peer.name);

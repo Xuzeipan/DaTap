@@ -22,7 +22,7 @@ struct Established {
     outgoing: bool,
 }
 fn handshake(
-    stream: TcpStream,
+    stream: impl transport::Wire + 'static,
     private: Key,
     ip: Ipv4Addr,
     outgoing: bool,
@@ -95,10 +95,16 @@ struct Session {
     control: Option<Control>,
     outgoing: bool,
     ready_sent: bool,
+    frames: u32,
+    sample: Instant,
+    previous_frame: Option<Instant>,
+    gap: Duration,
+    remote_lan: bool,
+    offered_lan: bool,
 }
 impl Session {
     fn new(e: Established, v: &mut View) -> Result<Self, String> {
-        e.channel.stream.set_nonblocking(true).map_err(err)?;
+        e.channel.stream.interactive().map_err(err)?;
         v.side = v
             .config
             .trust(&e.peer.id)
@@ -127,12 +133,17 @@ impl Session {
             control: None,
             outgoing: e.outgoing,
             ready_sent: false,
+            frames: 0,
+            sample: Instant::now(),
+            previous_frame: None,
+            gap: Duration::ZERO,
+            remote_lan: false,
+            offered_lan: false,
         })
     }
     fn close(&mut self) {
         self.control.take();
         let _ = self.ch.send(&Msg::Disconnect);
-        let _ = self.ch.stream.shutdown(Shutdown::Both);
     }
     fn confirm(&mut self, v: &mut View, token: String, trust: bool) -> Result<(), String> {
         if v.phase != "pair"
@@ -218,7 +229,17 @@ impl Session {
         }
         for _ in 0..64 {
             let Some(msg) = self.ch.poll()? else { break };
+            if matches!(msg, Msg::Frame(..)) && self.control.is_some() && !pause_input {
+                let now = Instant::now();
+                if let Some(t) = self.previous_frame.replace(now) {
+                    self.gap = self.gap.max(now.duration_since(t))
+                }
+                self.frames += 1;
+            }
             match msg {
+                Msg::LanAvailable(on) if self.ch.stream.bluetooth() && self.control.is_some() => {
+                    self.remote_lan = on
+                }
                 Msg::Disconnect => return Err("对方已断开".into()),
                 Msg::Ping(n) => out.push(Msg::Pong(n)),
                 Msg::Pong(n) => {
@@ -255,8 +276,13 @@ impl Session {
                         v.config.save(path)?;
                     }
                     if let Some(t) = v.config.trusted.iter_mut().find(|t| t.id == peer.id) {
-                        if t.ip != peer.ip || t.paused || t.name != peer.name {
-                            t.ip = peer.ip;
+                        if (!peer.ip.is_unspecified() && t.ip != peer.ip)
+                            || t.paused
+                            || t.name != peer.name
+                        {
+                            if !peer.ip.is_unspecified() {
+                                t.ip = peer.ip;
+                            }
                             t.paused = false;
                             t.name = peer.name.clone();
                             v.config.save(path)?;
@@ -283,6 +309,14 @@ impl Session {
         }
         if let Some(c) = &mut self.control {
             c.tick(v, &mut out, !v.heartbeat_paused)?;
+        }
+        if self.sample.elapsed() >= Duration::from_secs(1) {
+            v.rate = (self.frames as f64 / self.sample.elapsed().as_secs_f64()).round() as u32;
+            v.gap_ms = self.gap.as_millis();
+            self.frames = 0;
+            self.sample = Instant::now();
+            self.gap = Duration::ZERO;
+            self.previous_frame = None;
         }
         for msg in out {
             self.ch.send(&msg)?;
@@ -341,6 +375,11 @@ struct ManagerState {
     session: Option<Session>,
     retry: Instant,
     failures: usize,
+    radio: Option<ble::Radio>,
+    manual_id: String,
+    manual_until: Option<Instant>,
+    radio_after: Instant,
+    idle_since: Instant,
     next_check: Instant,
 }
 impl ManagerState {
@@ -360,6 +399,8 @@ impl ManagerState {
         v.verified = 0;
         v.hook.clear();
         v.rtt = 0;
+        v.rate = 0;
+        v.gap_ms = 0;
     }
     fn close(&mut self, pause: bool) {
         if let Some(s) = self.session.as_mut() {
@@ -376,11 +417,20 @@ impl ManagerState {
     }
     fn network(&mut self) -> Result<(), String> {
         self.close(false);
+        self.radio = None;
+        self.v.radio.clear();
+        self.v.candidates.clear();
+        self.manual_until = None;
+        self.radio_after = Instant::now();
         self.discovery.take();
         self.listeners.clear();
         self.v.nearby.clear();
         self.v.error.clear();
-        self.lan = interfaces();
+        self.lan = if self.v.config.route == Route::Bluetooth {
+            vec![]
+        } else {
+            interfaces()
+        };
         self.v.ips = self.lan.iter().map(|i| i.0).collect();
         self.retry = Instant::now();
         self.failures = 0;
@@ -388,7 +438,7 @@ impl ManagerState {
             self.private = None;
             return Ok(());
         }
-        if self.lan.is_empty() {
+        if self.lan.is_empty() && self.v.config.route == Route::Lan {
             return Err("未找到局域网 IPv4 地址，请检查 Wi-Fi 或网线".into());
         }
         if self.private.is_none() {
@@ -396,7 +446,18 @@ impl ManagerState {
             self.v.id = id(&public(k));
             self.private = Some(k);
         }
+        self.rebind()
+    }
+    fn rebind(&mut self) -> Result<(), String> {
+        self.discovery = None;
+        self.listeners.clear();
+        self.v.nearby.clear();
+        self.v.ips = self.lan.iter().map(|i| i.0).collect();
+        if self.lan.is_empty() {
+            return Ok(());
+        }
         self.listeners = bind(&self.lan)?;
+        self.radio_after = Instant::now() + Duration::from_secs(2);
         self.advertise()
     }
     fn advertise(&mut self) -> Result<(), String> {
@@ -423,6 +484,10 @@ impl ManagerState {
         if self.attempt.is_some() || self.session.is_some() {
             return Err("已有连接或请求，请先断开".into());
         }
+        self.manual_until = None;
+        self.radio = None;
+        self.v.radio.clear();
+        self.v.candidates.clear();
         let private = self.private.ok_or("本机身份不可用")?;
         let config = self.v.config.clone();
         let socket = Arc::new(Mutex::new(AttemptSocket::default()));
@@ -454,6 +519,13 @@ impl ManagerState {
     fn action(&mut self, a: Action) -> Result<(), String> {
         self.v.error.clear();
         match a {
+            Action::Route { route } => {
+                let mut config = self.v.config.clone();
+                config.route = route;
+                config.save(&self.path)?;
+                self.v.config = config;
+                return self.network();
+            }
             Action::Enable { on } => {
                 self.v.config.enabled = on;
                 self.v.config.save(&self.path).inspect_err(|_| {
@@ -461,6 +533,17 @@ impl ManagerState {
                     let _ = self.network();
                 })?;
                 return self.network();
+            }
+            Action::PairBluetooth { id }
+                if cfg!(windows)
+                    && self.v.config.enabled
+                    && self.v.config.route != Route::Lan
+                    && self.v.phase == "idle" =>
+            {
+                self.manual_id = id;
+                self.manual_until = Some(Instant::now() + Duration::from_secs(30));
+                self.radio_after = Instant::now();
+                return Ok(());
             }
             Action::Refresh => {
                 return if self.session.is_none() {
@@ -477,7 +560,13 @@ impl ManagerState {
                     trust,
                 )
             }
-            Action::Disconnect => self.close(true),
+            Action::Disconnect => {
+                self.close(true);
+                self.radio = None;
+                self.radio_after = Instant::now() + Duration::from_secs(3);
+                self.v.radio.clear();
+                self.v.candidates.clear();
+            }
             Action::Forget { id } => {
                 if self.attempt.is_some() || self.v.peer.as_ref().is_some_and(|p| p.id == id) {
                     self.close(false)
@@ -545,17 +634,85 @@ impl ManagerState {
         }
         self.v.config.save(&self.path)
     }
+    fn poll_radio(&mut self) -> Result<bool, String> {
+        if self.v.config.route == Route::Lan
+            || self.private.is_none()
+            || Instant::now() < self.radio_after
+        {
+            return Ok(false);
+        }
+        let manual = self.manual_until.is_some_and(|t| Instant::now() < t);
+        let radio = self.radio.get_or_insert_with(ble::start);
+        let selected = manual && self.manual_id.starts_with("ble-");
+        {
+            let mut scan = radio.scan.lock().unwrap();
+            self.v.candidates = scan.candidates.clone();
+            scan.target = if selected {
+                Some(self.manual_id.clone())
+            } else if manual || self.v.config.trusted.iter().any(|t| t.auto && !t.paused) {
+                Some(String::new())
+            } else {
+                None
+            };
+        }
+        let Ok(pipe) = radio.ready.try_recv() else {
+            return Ok(false);
+        };
+        radio.scan.lock().unwrap().target = None;
+        self.manual_until = None;
+        self.v.candidates.clear();
+        let expected = if manual && !selected {
+            std::mem::take(&mut self.manual_id)
+        } else {
+            String::new()
+        };
+        let auto = cfg!(windows) && !manual;
+        let private = self.private.unwrap();
+        let config = self.v.config.clone();
+        let (tx, rx) = mpsc::channel();
+        let socket = Arc::new(Mutex::new(AttemptSocket::default()));
+        self.attempt = Some(Attempt {
+            rx,
+            socket,
+            started: Instant::now(),
+            auto: false,
+        });
+        self.v.phase = "connecting".into();
+        thread::spawn(move || {
+            let _ = tx.send(handshake(
+                pipe,
+                private,
+                Ipv4Addr::UNSPECIFIED,
+                cfg!(windows),
+                expected,
+                auto,
+                config,
+            ));
+        });
+        Ok(true)
+    }
     fn backoff(&mut self) {
         self.retry = Instant::now() + Duration::from_secs([1, 2, 5, 10, 30][self.failures.min(4)]);
+        if self.v.config.route == Route::Auto {
+            self.retry = self.retry.max(Instant::now() + Duration::from_secs(5));
+        }
         self.failures += 1;
     }
     fn poll(&mut self) -> Result<(), String> {
         if !self.v.config.enabled {
             return Ok(());
         }
-        if Instant::now() >= self.next_check {
+        if self.v.config.route != Route::Bluetooth && Instant::now() >= self.next_check {
             self.next_check = Instant::now() + Duration::from_secs(3);
             if interfaces() != self.lan {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.ch.stream.bluetooth())
+                {
+                    self.lan = interfaces();
+                    return self.rebind();
+                }
                 return self.network();
             }
         }
@@ -575,6 +732,9 @@ impl ManagerState {
                 self.retry = Instant::now();
             }
         }
+        if let Some(r) = &self.radio {
+            self.v.radio = r.status.lock().unwrap().clone()
+        }
         if let Some(s) = &mut self.session {
             if let Err(e) = s.tick(&mut self.v, &self.path) {
                 let deliberate = e == "对方已断开";
@@ -592,6 +752,33 @@ impl ManagerState {
             }
             if self.v.phase == "connected" {
                 self.failures = 0;
+                if self.v.role != "local" || self.v.heartbeat_paused {
+                    self.idle_since = Instant::now()
+                }
+                let offer = s.ch.stream.bluetooth()
+                    && self.v.config.route == Route::Auto
+                    && self.idle_since.elapsed() >= Duration::from_secs(5)
+                    && s.started.elapsed() >= Duration::from_secs(30)
+                    && self.v.peer.as_ref().is_some_and(|p| {
+                        self.v
+                            .config
+                            .trust(&p.id)
+                            .is_some_and(|t| t.auto && !t.paused)
+                            && self.v.nearby.iter().any(|n| n.compatible && n.id == p.id)
+                    });
+                if offer != s.offered_lan {
+                    s.ch.send(&Msg::LanAvailable(offer))?;
+                    s.offered_lan = offer;
+                }
+                if offer && s.remote_lan && cfg!(windows) {
+                    self.clear();
+                    self.radio = None;
+                    self.v.radio.clear();
+                    self.retry = Instant::now();
+                    self.radio_after = self.retry + Duration::from_secs(4);
+                }
+            } else {
+                self.idle_since = Instant::now()
             }
         } else if let Some(a) = &self.attempt {
             let outcome = match a.rx.try_recv() {
@@ -624,9 +811,14 @@ impl ManagerState {
                     }
                 }
             }
+        } else if self.poll_radio()? {
+            return Ok(());
         } else if let Some((stream, ip)) = accept(&self.listeners, &self.lan) {
             self.begin(ip, Some(stream), String::new(), false)?;
-        } else if Instant::now() >= self.retry && !self.listeners.is_empty() {
+        } else if Instant::now() >= self.retry
+            && !self.listeners.is_empty()
+            && !self.manual_until.is_some_and(|t| Instant::now() < t)
+        {
             let list: Vec<_> = self
                 .v
                 .config
@@ -680,6 +872,11 @@ pub fn run(
         session: None,
         retry: Instant::now(),
         failures: 0,
+        radio: None,
+        manual_id: String::new(),
+        manual_until: None,
+        radio_after: Instant::now(),
+        idle_since: Instant::now(),
         next_check: Instant::now(),
     };
     let read_error = std::mem::take(&mut m.v.error);
@@ -693,6 +890,7 @@ pub fn run(
     let mut prev = String::new();
     let mut was_pairing = false;
     let mut can_switch = false;
+    let mut route = m.v.config.route;
     loop {
         let interval = if m.session.is_some() {
             2
@@ -727,8 +925,21 @@ pub fn run(
             (_, "connected", "receiving") => format!("正在被 {name} 控制"),
             (_, "connected", "pending") => "等待对方接受控制".into(),
             (_, "connected", _) => format!("已连接 {name} · 本机控制"),
+            _ if v.config.route != Route::Lan => "正在查找附近设备".into(),
             _ if m.listeners.is_empty() => "服务不可用".into(),
             _ => "正在查找附近设备".into(),
+        };
+        let status = match &v.peer {
+            Some(p) => format!(
+                "{} · {status}",
+                if p.ip.is_unspecified() {
+                    "蓝牙"
+                } else {
+                    "局域网"
+                }
+            ),
+            None if v.config.enabled && !v.radio.is_empty() => format!("{status} · {}", v.radio),
+            _ => status,
         };
         let enabled = !v.heartbeat_paused
             && v.ready
@@ -736,7 +947,8 @@ pub fn run(
             && (v.local.allows(v.remote) || v.role == "receiving");
         let show = entering_pair(was_pairing, &v.phase);
         was_pairing = v.phase == "pair";
-        let changed = show || prev != status || enabled != can_switch;
+        let changed = route != v.config.route || show || prev != status || enabled != can_switch;
+        route = v.config.route;
         can_switch = enabled;
         if changed || last.elapsed() >= Duration::from_millis(100) {
             v.status = status.clone();
@@ -848,6 +1060,11 @@ mod attempt_tests {
             session: None,
             retry: Instant::now(),
             failures: 0,
+            radio: None,
+            manual_id: String::new(),
+            manual_until: None,
+            radio_after: Instant::now(),
+            idle_since: Instant::now(),
             next_check: Instant::now() + Duration::from_secs(60),
         }
     }
@@ -1027,6 +1244,61 @@ mod tests {
         (a, b)
     }
     #[test]
+    fn trusted_lan_to_ble_reauthenticates_without_reclaiming() {
+        let (a, b) = connected();
+        let (client, server, relay) = ble::loopback();
+        let cfg = b.1.config.clone();
+        let job = thread::spawn(move || {
+            handshake(
+                server,
+                [7; 32],
+                Ipv4Addr::UNSPECIFIED,
+                false,
+                String::new(),
+                false,
+                cfg,
+            )
+        });
+        let left = handshake(
+            client,
+            [1; 32],
+            Ipv4Addr::UNSPECIFIED,
+            true,
+            b.1.id.clone(),
+            true,
+            a.1.config.clone(),
+        )
+        .unwrap();
+        let right = job.join().unwrap().unwrap();
+        assert!(left.auto && right.auto);
+        let mut va = a.1.clone();
+        let mut vb = b.1.clone();
+        va.ready = false;
+        vb.ready = false;
+        let mut x = Node(Session::new(left, &mut va).unwrap(), va, a.2.clone());
+        let mut y = Node(Session::new(right, &mut vb).unwrap(), vb, b.2.clone());
+        pump(&mut x, &mut y);
+        assert_eq!(x.1.phase, "connected");
+        assert_eq!(x.1.role, "local");
+        assert!(!x.1.ready && !y.1.ready);
+        assert_eq!(x.1.config.trusted.len(), 1);
+        assert_eq!(x.1.config.trusted[0].ip, Ipv4Addr::LOCALHOST);
+        x.verify();
+        y.verify();
+        pump(&mut x, &mut y);
+        x.toggle();
+        pump(&mut x, &mut y);
+        assert_eq!(x.1.role, "sending");
+        x.toggle();
+        pump(&mut x, &mut y);
+        y.toggle();
+        pump(&mut x, &mut y);
+        assert_eq!(y.1.role, "sending");
+        drop(x);
+        drop(y);
+        relay.join().unwrap();
+    }
+    #[test]
     fn trust_and_revoke() {
         let (a, b) = connected();
         let ca = a.1.config.clone();
@@ -1093,7 +1365,9 @@ mod tests {
         assert_eq!(b.1.role, "sending");
         b.input(Input::Key(4, true));
         pump(&mut a, &mut b);
-        a.0.last -= Duration::from_secs(2);
+        // Simulate silence without a pending Pong from the last pump restoring the link.
+        a.0.probes.clear();
+        a.0.last = Instant::now() - Duration::from_secs(2);
         assert!(a.tick().is_ok());
         assert!(a.1.heartbeat_paused);
         assert_eq!(a.1.role, "local");

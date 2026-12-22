@@ -1,9 +1,7 @@
+use super::transport::Wire;
 use super::*;
 use sha2::{Digest, Sha256};
-use std::{
-    io::{Read, Write},
-    net::TcpStream,
-};
+use std::io::Read;
 pub const PORT: u16 = 47321;
 const LIMIT: usize = 2048;
 const PROLOGUE: &[u8] = b"DaTap LAN v1";
@@ -52,8 +50,9 @@ pub enum Msg {
     Release(u64, u16),
     Frame(u64, u64, Input),
     State(u64, u64, [u8; 32], u8),
+    LanAvailable(bool),
 }
-fn write(stream: &mut TcpStream, buf: &[u8]) -> Result<(), String> {
+fn write(stream: &mut dyn Wire, buf: &[u8]) -> Result<(), String> {
     let mut data = [0u8; LIMIT + 2];
     data[..2].copy_from_slice(&(buf.len() as u16).to_be_bytes());
     data[2..buf.len() + 2].copy_from_slice(buf);
@@ -61,7 +60,7 @@ fn write(stream: &mut TcpStream, buf: &[u8]) -> Result<(), String> {
         .write_all(&data[..buf.len() + 2])
         .map_err(transport_err)
 }
-fn read(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+fn read(stream: &mut dyn Wire) -> Result<Vec<u8>, String> {
     let mut head = [0; 2];
     stream.read_exact(&mut head).map_err(transport_err)?;
     let n = u16::from_be_bytes(head) as usize;
@@ -87,7 +86,7 @@ pub(super) fn transport_err(e: std::io::Error) -> String {
     }
 }
 pub struct Channel {
-    pub stream: TcpStream,
+    pub stream: Box<dyn Wire>,
     state: snow::TransportState,
     pub peer: Key,
     pub code: String,
@@ -98,10 +97,10 @@ impl Channel {
         let data = postcard::to_stdvec(msg).map_err(err)?;
         let mut out = [0; LIMIT];
         let n = self.state.write_message(&data, &mut out).map_err(err)?;
-        write(&mut self.stream, &out[..n])
+        write(&mut *self.stream, &out[..n])
     }
     pub fn recv(&mut self) -> Result<Msg, String> {
-        let data = read(&mut self.stream)?;
+        let data = read(&mut *self.stream)?;
         self.decode(&data)
     }
     // A partial frame must never block local release, even on a stalled TCP stream.
@@ -141,19 +140,18 @@ impl Channel {
         }
         Ok(msg)
     }
-    pub fn connect(mut stream: TcpStream, private: &Key, initiator: bool) -> Result<Self, String> {
-        // accept() on a nonblocking listener may yield a nonblocking stream on macOS.
-        // Noise setup uses read_exact, so restore blocking mode before the handshake.
-        stream.set_nonblocking(false).map_err(err)?;
-        stream.set_nodelay(true).map_err(err)?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .map_err(err)?;
-        stream
-            .set_write_timeout(Some(Duration::from_millis(150)))
-            .map_err(err)?;
+    pub fn connect(
+        mut stream: impl Wire + 'static,
+        private: &Key,
+        initiator: bool,
+    ) -> Result<Self, String> {
+        stream.prepare().map_err(err)?;
         let builder = snow::Builder::new("Noise_XX_25519_ChaChaPoly_SHA256".parse().map_err(err)?)
-            .prologue(PROLOGUE)
+            .prologue(if stream.bluetooth() {
+                b"DaTap BLE GATT v1"
+            } else {
+                PROLOGUE
+            })
             .local_private_key(private);
         let mut hs = if initiator {
             builder.build_initiator()
@@ -184,7 +182,7 @@ impl Channel {
         }
         let transcript = hs.get_handshake_hash().to_owned();
         let mut ch = Self {
-            stream,
+            stream: Box::new(stream),
             state: hs.into_transport_mode().map_err(err)?,
             peer,
             code: String::new(),
@@ -234,7 +232,7 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     #[test]
     fn encrypted_pair() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();

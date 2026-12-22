@@ -437,7 +437,10 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let perm = MenuItem::with_id(app, "perm", "输入监控授权指引…", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
 
-    let (enabled, status, can_switch) = app.state::<link::Link>().menu();
+    let (enabled, status, can_switch, route) = app.state::<link::Link>().menu();
+    let lan = CheckMenuItem::with_id(app,"route-lan","仅局域网",true,route==link::Route::Lan,None::<&str>)?;
+    let auto = CheckMenuItem::with_id(app,"route-auto","自动选择（允许蓝牙）",true,route==link::Route::Auto,None::<&str>)?;
+    let ble = CheckMenuItem::with_id(app,"route-ble","仅蓝牙（允许广播或扫描）",true,route==link::Route::Bluetooth,None::<&str>)?;
     let devices = MenuItem::with_id(app, "devices", "设备互联…", true, None::<&str>)?;
     let sharing = CheckMenuItem::with_id(app, "sharing", "键鼠共享", true, enabled, None::<&str>)?;
     let connection = MenuItem::with_id(app, "connection", status, true, None::<&str>)?;
@@ -447,6 +450,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let mut items: Vec<&dyn IsMenuItem<Wry>> = vec![
         &devices,
         &sharing,
+        &auto, &lan, &ble,
         &connection,
         &switch,
         &toggle,
@@ -468,6 +472,15 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
 fn on_menu(app: &AppHandle, id: &str) {
     match id {
         "devices" | "connection" => link::open(app),
+        "route-auto" | "route-lan" | "route-ble" => {
+            let route=match id {
+                "route-auto"=>link::Route::Auto,
+                "route-ble"=>link::Route::Bluetooth,
+                _=>link::Route::Lan,
+            };
+            app.state::<link::Link>().send(link::Action::Route{route});
+            link::open(app);
+        }
         "sharing" => {
             let link = app.state::<link::Link>();
             let on = !link.menu().0;
