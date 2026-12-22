@@ -168,12 +168,12 @@ impl Capture {
             return false;
         }
         if self.sending {
-            if let Input::Move(dx, dy) = input {
-                if let Some(Input::Move(x, y)) = self.queue.back_mut() {
-                    *x = x.saturating_add(dx);
-                    *y = y.saturating_add(dy);
-                    return true;
-                }
+            if let (Input::Move(dx, dy), Some(Input::Move(x, y)))
+            | (Input::Scroll(dx, dy), Some(Input::Scroll(x, y))) = (input, self.queue.back_mut())
+            {
+                *x = x.saturating_add(dx);
+                *y = y.saturating_add(dy);
+                return true;
             }
             if self.queue.len() >= 128 {
                 self.cancel();
@@ -732,12 +732,23 @@ mod tests {
             Input::Move(2, 4),
             Input::Button(0, true),
             Input::Move(1, 1),
+            Input::Scroll(2, 3),
+            Input::Scroll(0, -1),
+            Input::Key(4, true),
+            Input::Scroll(0, 1),
         ] {
             c.capture(i, (0, 0));
         }
         assert_eq!(
             c.queue,
-            vec![Input::Move(3, 6), Input::Button(0, true), Input::Move(1, 1)]
+            vec![
+                Input::Move(3, 6),
+                Input::Button(0, true),
+                Input::Move(1, 1),
+                Input::Scroll(2, 2),
+                Input::Key(4, true),
+                Input::Scroll(0, 1)
+            ]
         );
     }
     #[test]
@@ -782,8 +793,8 @@ mod tests {
     fn queue_limit_and_stalled_manager_fail_open() {
         let mut c = Capture::new(Options::default(), Side::Top, (200, 120));
         c.sending = true;
-        for _ in 0..128 {
-            assert!(c.capture(Input::Scroll(0, 1), (0, 0)))
+        for i in 0..128 {
+            assert!(c.capture(Input::Key(4, i % 2 == 0), (0, 0)))
         }
         assert!(!c.capture(Input::Scroll(0, 1), (0, 0)));
         assert!(c.overflow && c.queue.is_empty() && !c.sending);

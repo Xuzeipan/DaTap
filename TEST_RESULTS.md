@@ -199,3 +199,27 @@ macOS 上用非阻塞连接和延迟首包复现了接收端错误 35、发起�
 - `pnpm build`、`pnpm test:release` 通过（11 项）；`cargo test --offline --locked --manifest-path src-tauri/Cargo.toml --all-targets -- --include-ignored` 通过（32 个库测试和 1 个示例测试）。覆盖迟到及过期 Pong、远程输入释放、心跳恢复后不重新验证即可切换，以及配对窗口只在新配对时显示。
 - `cargo clippy --offline --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` 退出码为 0；构建报告第三方依赖 `block 0.1.6` 的未来兼容性 warning。改动的 Rust 文件 rustfmt 检查通过。
 - 本机回归通过；尚未在两台真实设备上验证网络中断、恢复和控制切换。
+
+<a id="ble-030"></a>
+## 0.3.0 本地蓝牙开发验证
+
+在 macOS 上构建。首次沙箱测试无法绑定回环端口，允许本机网络后重新执行。连续滚动合并后，队列上限测试改用交替按下和释放，并单独验证移动和滚动合并顺序。
+
+- `pnpm build` 通过，`pnpm test:release` 11 项通过。
+- 在 src-tauri 执行 `cargo test --locked --all-targets -- --include-ignored --nocapture`，38 项库测试及 1 项示例测试通过，无忽略。包含真实本机 TCP 与 mDNS 回环、模拟 BLE 双向分片、超长、乱序、超时、背压、序号回绕、旧配置迁移、LAN 信任转 BLE、重新验证与双向切换。
+- `cargo clippy --locked --all-targets -- -D warnings` 和 `cargo xwin check --locked --all-targets --target x86_64-pc-windows-msvc` 通过。
+- Tauri release 构建 macOS universal 和 Windows x64 NSIS，关闭本地打包的 updater 产物。macOS 使用 ad hoc 签名，未公证。lipo 确认 arm64 和 x86_64，codesign 严格校验通过，Info.plist 有两个蓝牙权限用途项，hdiutil verify 通过。Windows 为交叉编译，未签名，7zz t 通过。构建警告包括 block 0.1.6 未来兼容性及 MSVC CRT 调试符号缺失。安装包与 SHA256SUMS 位于 `releases/0.3.0-local/`，未上传。
+- 统计脚本以三条合成数据验证，未采集真实输入。
+
+### 内存回环模拟
+
+执行 `cargo test --lib paced_simulation -- --nocapture` 可复现。一次调试构建运行结果如下。每档约 1 秒，合成移动帧经 Noise、分片、内存队列再原路回送，两个方向 ATT 载荷上限模拟为 20 和 71 字节。未经过蓝牙栈、射频、系统输入钩子、注入或显示。
+
+| 源频率 Hz | 回送数 | RTT P50 μs | RTT P95 μs |
+|---:|---:|---:|---:|
+| 60 | 60 | 658 | 968 |
+| 90 | 90 | 669 | 767 |
+| 125 | 125 | 693 | 1657 |
+| 250 | 250 | 665 | 1736 |
+
+真实 Mac 与 Windows BLE 发现、订阅、关 Wi-Fi 双向操控、实际输入延迟及抖动、拥塞共存、睡眠恢复、两小时长稳、权限提示、桌宠和旧版双机回归均待验收。没有 RFCOMM 实测对照。参见[双机测试表](BLE_TEST.md)。

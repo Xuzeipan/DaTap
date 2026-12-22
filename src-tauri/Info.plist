@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>允许 DaTap 通过蓝牙与 Windows 配对并加密共享键鼠。</string>
+  <key>NSBluetoothPeripheralUsageDescription</key><string>广播 DaTap 键鼠共享服务。</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>开启键鼠共享后，DaTap 会在局域网内发现设备并与配对的电脑建立加密连接。</string>
   <key>NSBonjourServices</key>

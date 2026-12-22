@@ -1,9 +1,11 @@
+mod ble;
 mod control;
 mod discovery;
 #[cfg(all(target_os = "macos", not(test)))]
 mod macos;
 mod manager;
 mod protocol;
+mod transport;
 #[cfg(all(target_os = "macos", not(test)))]
 use macos as platform;
 #[cfg(all(windows, not(test)))]
@@ -107,8 +109,17 @@ struct Trust {
     side: Side,
     ip: Ipv4Addr,
 }
+#[derive(Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub(crate) enum Route {
+    #[default]
+    Lan,
+    Auto,
+    Bluetooth,
+}
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Config {
+    #[serde(default)]
+    route: Route,
     enabled: bool,
     options: Options,
     trusted: Vec<Trust>,
@@ -140,6 +151,10 @@ struct Peer {
 pub(crate) struct View {
     config: Config,
     id: String,
+    radio: String,
+    candidates: Vec<String>,
+    rate: u32,
+    gap_ms: u128,
     ips: Vec<Ipv4Addr>,
     nearby: Vec<Peer>,
     peer: Option<Peer>,
@@ -165,6 +180,8 @@ pub(crate) struct View {
 #[serde(tag = "action")]
 pub(crate) enum Action {
     Enable { on: bool },
+    Route { route: Route },
+    PairBluetooth { id: String },
     Refresh,
     Connect { ip: Ipv4Addr, id: String },
     Confirm { token: String, trust: bool },
@@ -192,7 +209,7 @@ impl Link {
             .unwrap()
             .recv_timeout(Duration::from_millis(900));
     }
-    pub fn menu(&self) -> (bool, String, bool) {
+    pub fn menu(&self) -> (bool, String, bool, Route) {
         let v = self.view.lock().unwrap();
         (
             v.config.enabled,
@@ -202,6 +219,7 @@ impl Link {
                 && v.remote_ready
                 && v.phase == "connected"
                 && (v.local.allows(v.remote) || v.role == "receiving"),
+            v.config.route,
         )
     }
     pub fn send(&self, a: Action) {
