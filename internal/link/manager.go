@@ -541,6 +541,12 @@ func (m *Manager) runSession(conn net.Conn, initiator bool, prologue string) {
 			return
 		}
 		switch msg.Kind {
+		case MsgRequest, MsgAccept, MsgRelease, MsgFrame, MsgLayout, MsgSettings:
+			if !m.paired(ch) {
+				continue
+			}
+		}
+		switch msg.Kind {
 		case MsgConfirm:
 			remoteConfirmed = true
 			m.mu.Lock()
@@ -557,6 +563,10 @@ func (m *Manager) runSession(conn net.Conn, initiator bool, prologue string) {
 			}
 		case MsgReady:
 			m.mu.Lock()
+			if !m.view.Confirmed {
+				m.mu.Unlock()
+				return
+			}
 			m.view.Phase = "connected"
 			m.view.Status = "已连接 " + peer.Name
 			m.view.Ready = true
@@ -682,6 +692,16 @@ func (m *Manager) closeSessionLocked() {
 	}
 	m.chanMu.Unlock()
 	m.ctrl.ReleaseAll()
+}
+
+// paired reports whether ch is the current session and the local user has
+// confirmed pairing (or both sides already trust each other).
+func (m *Manager) paired(ch *Channel) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.chanMu.Lock()
+	defer m.chanMu.Unlock()
+	return m.ch == ch && m.view.Phase == "connected" && m.view.Confirmed
 }
 
 func (m *Manager) isTrustedLocked(id string, pub Key) bool {
