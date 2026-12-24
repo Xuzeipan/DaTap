@@ -641,12 +641,10 @@ func (st *State) View() {
 	ui.ZStack().
 		Style(s.Width(s.Fill), s.Height(s.Fill)).
 		Children(func() {
-			ui.Box().
+			canvas := ui.Box().
 				DragWindow().
 				Style(s.Width(s.Fill), s.Height(s.Fill)).
 				Draw(func(p *ui.Painter, r ui.Rect) {
-					_ = st.tick.Get()
-
 					st.mu.Lock()
 					bm := st.bitmaps[st.curFile]
 					kb := st.kb
@@ -675,6 +673,10 @@ func (st *State) View() {
 						kb.DrawPressedKeys(p, r, pressed)
 					}
 				})
+			ui.Effect(func() {
+				_ = st.tick.Get()
+				canvas.Repaint()
+			})
 
 			ui.Show(func() bool { return st.Hint.Get() != "" }, func() {
 				ui.Column().

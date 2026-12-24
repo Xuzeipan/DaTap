@@ -229,7 +229,7 @@ func (st *State) renderLayoutCard() {
 
 		const stageW = float32(360)
 		const stageH = float32(180)
-		ui.Box().
+		stage := ui.Box().
 			Style(s.Width(stageW), s.Height(stageH), s.Radius(10), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).
 			OnPointer(func(ev ui.PointerEvent) {
 				if ev.Kind == ui.PointerPress || (ev.Kind == ui.PointerMove && ev.Button == 0) {
@@ -240,9 +240,13 @@ func (st *State) renderLayoutCard() {
 				}
 			}).
 			Draw(func(p *ui.Painter, r ui.Rect) {
-				side := st.view.Get().Side
+				side := st.view.Peek().Side
 				drawLayoutStage(p, r, side)
 			})
+		ui.Effect(func() {
+			_ = st.view.Get().Side
+			stage.Repaint()
+		})
 	})
 }
 

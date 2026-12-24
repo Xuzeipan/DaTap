@@ -503,10 +503,9 @@ func (st *State) renderPreviewGrid() {
 				file := spec.File
 				label := spec.Label
 				ui.Column().Style(s.Grow(1), s.Gap(4), s.Align(s.Center)).Children(func() {
-					ui.Box().
+					preview := ui.Box().
 						Style(s.Width(s.Fill), s.Height(110), s.Radius(8), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).
 						Draw(func(p *ui.Painter, rect ui.Rect) {
-							_ = st.previewTick.Get()
 							drawCheckerboard(p, rect)
 							st.mu.Lock()
 							bm := st.bitmaps[file]
@@ -515,6 +514,10 @@ func (st *State) renderPreviewGrid() {
 								p.Image(bm, rect, ui.Contain)
 							}
 						})
+					ui.Effect(func() {
+						_ = st.previewTick.Get()
+						preview.Repaint()
+					})
 					ui.Text(label).Style(mutedText)
 				})
 			}
@@ -533,13 +536,12 @@ func (st *State) renderStep3Calibration() {
 			ui.Show(func() bool { return st.KBEnabled.Get() }, func() {
 				const stageW = 420.0
 				const stageH = 315.0
-				ui.Box().
+				calStage := ui.Box().
 					Style(s.Width(stageW), s.Height(stageH), s.Radius(8), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).
 					OnPointer(func(ev ui.PointerEvent) {
 						st.handleCalibrationPointer(ev, stageW, stageH)
 					}).
 					Draw(func(p *ui.Painter, r ui.Rect) {
-						_ = st.calTick.Get()
 						drawCheckerboard(p, r)
 
 						st.mu.Lock()
@@ -552,6 +554,10 @@ func (st *State) renderStep3Calibration() {
 						}
 						drawCalibrationOverlay(p, r, pts)
 					})
+				ui.Effect(func() {
+					_ = st.calTick.Get()
+					calStage.Repaint()
+				})
 			})
 		})
 	})

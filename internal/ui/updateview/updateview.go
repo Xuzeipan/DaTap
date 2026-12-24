@@ -141,10 +141,10 @@ func (st *State) View() {
 
 					ui.Show(func() bool { return st.status.Get().Phase == updates.PhaseDownloading }, func() {
 						ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-							ui.Box().
+							bar := ui.Box().
 								Style(s.Width(s.Fill), s.Height(8), s.Radius(4)).
 								Draw(func(p *ui.Painter, r ui.Rect) {
-									cur := st.status.Get()
+									cur := st.status.Peek()
 									p.Fill(r, s.RGBA(128, 128, 140, 60), 4)
 									if cur.Total > 0 {
 										frac := float32(cur.Downloaded) / float32(cur.Total)
@@ -154,6 +154,12 @@ func (st *State) View() {
 										p.Fill(ui.Rect{X: r.X, Y: r.Y, W: r.W * frac, H: r.H}, s.RGBA(255, 126, 88, 255), 4)
 									}
 								})
+							ui.Effect(func() {
+								cur := st.status.Get()
+								_ = cur.Downloaded
+								_ = cur.Total
+								bar.Repaint()
+							})
 							ui.Text(func() string {
 								cur := st.status.Get()
 								if cur.Total > 0 {
