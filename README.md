@@ -1,214 +1,65 @@
-# DaTap
+# DaTap 1.0
 
-跟着你敲键盘、动鼠标的影子桌面宠物。
+轻量级桌面宠物与跨设备加密键鼠共享工具。底层已全面迁移为 **纯 Go + MyGo 原生 UI**（无 WebView、无 Node/Rust 依赖、`CGO_ENABLED=0`），单文件运行，低内存占用。
 
-DaTap 使用 Tauri 2 构建，在透明置顶的小窗口里放一只陪你工作的宠物：打字时敲键盘，移动鼠标时跟着操作，空闲时安静睡觉。支持切换内置角色，也可以制作自己的宠物。
+## 核心特性
 
-> 当前开发版本为 `0.3.0`。蓝牙键鼠共享待 Mac 与 Windows 双机验收，详见[测试步骤](BLE_TEST.md)。
+- **原生透明宠物窗**：无边框、置顶、透明、不抢焦点；根据姿态图 Alpha 通道自动计算并合并 `InputRegion` 实现精准鼠标穿透，支持拖拽与 5 档缩放（50%–120%）。
+- **双模式宠物包兼容**：完全兼容 0.3.x 的 `manifest.json`（3D 俯视桌面视角 `desk` + 经典姿态 `classic`），内置「小黑影猫」与「猪猪侠」，升级后自定义宠物原样保留。
+- **3D 键盘背光与低功耗**：按 `manifest.keyboard` 三点仿射投影绘制 5 行实体背光键帽；空闲自动进入休眠，静止时 0 帧循环。
+- **原生宠物制作向导**：内置 3×2 AI 精灵图提示词生成、拖放/文件选择导入、纯 Go 绿幕/品红去背与联合包围盒 4:3 自动切图、三点键盘背光标定与未保存退出保护。
+- **设备互联 v2（局域网 + 蓝牙）**：
+  - `Noise_XX_25519_ChaChaPoly_SHA256` 端到端加密（prologue `datap-link/2` / `datap-ble/2`）与 6 位 Commit-Reveal 安全配对码。
+  - mDNS (`_datap._tcp`, `v=2`) + UDP 47321 局域网发现；macOS CoreBluetooth 外设（`purego/objc`）与 Windows BLE 中心端（`tinygo.org/x/bluetooth`）。
+  - 可交互拖拽屏幕相对位置，断连或切回本机时自动释放所有远程按键。
+- **自动更新与平滑迁移**：基于 `mygo.Updater` 的 Ed25519 双签名更新与增量更新，支持启动失败自动回滚；首次启动自动迁移 0.3.x 窗口状态并保留 `com.datap.app` 数据目录。
 
-## 功能
+## 环境与开发
 
-- **设备互联** 支持通过局域网或蓝牙配对两台电脑，按屏幕布局或快捷键切换键鼠控制。默认关闭。
-- **跟随键鼠**：根据全局键盘、鼠标移动和点击事件切换姿态，空闲后进入休眠状态。
-- **桌面陪伴**：透明、无边框、置顶窗口，支持拖动位置；透明区域允许鼠标穿透。
-- **内置角色**：小黑影猫、猪猪侠，支持通过托盘菜单切换。
-- **自定义宠物**：支持桌面视角和经典姿态两种宠物包格式。
-- **宠物制作向导**：生成图片提示词，导入 3×2 精灵图，自动切图、去除纯绿或品红背景，保存后切换为新宠物。
-- **托盘控制**：显示或隐藏、暂停跟随、调整大小、打开宠物文件夹、刷新宠物列表、设置开机自启。
-- **窗口记忆**：保存窗口位置和尺寸。
-- **软件更新**：启动后台检查，托盘打开关于更新窗口；手动下载、验签、安装并重启，保护未保存向导。
-
-## 本地开发
-
-### 环境准备
-
-- Node.js：建议使用 `22` 或更新版本。
-- pnpm：建议使用 `10`。
-- Rust：稳定版工具链，通过 [rustup](https://rustup.rs/) 安装。
-- 系统构建依赖：参考 [Tauri 环境准备文档](https://v2.tauri.app/start/prerequisites/)。macOS 需要 Xcode Command Line Tools；Windows 需要 Microsoft C++ Build Tools 和 WebView2。
-
-### 安装与启动
-
-在项目根目录执行：
+仅需 **Go 1.27.3+**（打包 Windows NSIS 安装器另需 `makensis`）：
 
 ```bash
-pnpm install --frozen-lockfile
-pnpm tauri dev
+# 运行全部单元测试与无窗口 UI 视图测试
+CGO_ENABLED=0 go test -v ./...
+
+# 本地开发运行
+CGO_ENABLED=0 go tool mygo dev
+
+# 重新生成键码映射表（internal/platform/keymap_gen.go）
+CGO_ENABLED=0 go run ./tools/keymapgen
+
+# 终端独立验证全局输入监听与 macOS BLE 广播
+CGO_ENABLED=0 go run ./cmd/inputprobe -duration 15s -ble
 ```
 
-Tauri 会自动启动 Vite 开发服务，并打开桌面宠物窗口。应用功能主要通过系统托盘操作；macOS 上入口位于菜单栏。
+## 打包构建
 
-### 常用命令
+在 macOS 上一条命令同时产出 macOS Universal（arm64 + amd64）与 Windows amd64 安装器：
 
-| 命令 | 用途 |
-| --- | --- |
-| `pnpm dev` | 仅启动 Vite 前端开发服务，默认端口为 `1420` |
-| `pnpm tauri dev` | 启动完整桌面应用 |
-| `pnpm build` | 执行 TypeScript 类型检查并构建前端 |
-| `pnpm preview` | 预览前端构建产物 |
-| `pnpm tauri build` | 构建桌面应用和安装包 |
-
-全局键鼠监听、托盘、窗口控制和宠物包保存依赖 Tauri 桌面环境，单独在浏览器中打开前端无法体验全部功能。
-
-桌面打包产物默认位于 `src-tauri/target/release/bundle/`；指定编译目标时，位于 `src-tauri/target/<target>/release/bundle/`。
-
-## 使用说明
-
-启动后，通过托盘菜单可以：
-
-| 菜单 | 作用 |
-| --- | --- |
-| 设备互联… | 查看本机 IP、连接与配对、管理信任和屏幕布局 |
-| 键鼠共享 | 独立开启或停止所选通道的共享服务 |
-| 切换控制设备 | 双端均完成快捷键验证后可用 |
-| 显示 / 隐藏 | 切换宠物窗口可见性 |
-| 跟随键鼠 | 开启或暂停输入响应 |
-| 宠物大小 | 选择 50%、65%、80%、100% 或 120% |
-| 切换宠物 | 选择内置角色或自定义宠物 |
-| 创建宠物向导… | 打开宠物制作工具 |
-| 刷新宠物列表 | 重新扫描手动添加的宠物包 |
-| 打开宠物文件夹 | 打开应用数据目录下的 `pets/` 文件夹 |
-| 开机自启 | 开启或关闭登录后自动启动 |
-| 关于 DaTap / 检查更新… | 查看版本、更新说明、进度，下载安装并重启 |
-| 退出 | 关闭应用 |
-
-### macOS 输入监控权限
-
-跟随键鼠需要系统的「输入监控」权限。
-
-1. 点击托盘菜单中的「输入监控授权指引…」。
-2. 在「系统设置 → 隐私与安全性 → 输入监控」中，允许 DaTap 或系统提示的实际运行程序。
-3. 完全退出应用，再重新启动。
-
-如果宠物能显示但不响应键鼠，先检查此权限，再确认托盘中的「跟随键鼠」已开启。
-
-## 设备互联（0.3.0 测试版）
-
-### 不接入 Wi-Fi 时使用蓝牙
-
-1. Mac 和 Windows 都安装 0.3.0。两端打开系统蓝牙，在托盘或「设备互联」选择「仅蓝牙」并开启键鼠共享。该模式停止共享功能的 TCP 监听、mDNS 和 UDP 发现。Mac 允许蓝牙、输入监控与辅助功能，Windows 允许桌面应用使用蓝牙。
-2. Mac 广播 DaTap 服务。在 Windows 附近设备列表选择 Mac，或点击「连接附近的 Mac」尝试连接首个匹配设备。列表中的短编号仅用于区分本次扫描结果，连接后再核实设备身份。无需将 Mac 添加成系统蓝牙键盘。
-3. 按下方第 3 至 6 步核对配对码、验证快捷键和设置屏幕位置。Mac 触控板的移动、滚动、点击和拖动通过鼠标事件传输。Windows 也可以主动控制 Mac。系统多指手势不透传。
-
-新安装默认关闭共享。旧配置保留原开关与信任，未选择蓝牙时只运行局域网。选择「自动选择」代表同意蓝牙广播或扫描，优先尝试局域网。双方都授权自动重连后才能无提示恢复。蓝牙会话建立至少 30 秒且双方空闲至少 5 秒、均发现对方局域网服务时，尝试重新建立局域网连接。切换通道会结束旧会话并重新认证，不会自动接管鼠标。手动断开会暂停该设备的自动重连。要彻底停止蓝牙服务，请选择「仅局域网」或关闭共享。
-
-### 局域网连接和通用控制步骤
-
-1. 两台电脑接入可信的同一 IPv4 局域网，从托盘打开「设备互联」，分别开启「键鼠共享」。Mac 需要本地网络、输入监控和辅助功能权限。Windows 请允许 DaTap 访问专用网络。系统权限改变后可点「重试」，必要时重启应用。
-2. 从附近设备中选择另一台，或输入对方「本机」一行右侧与自己同网段的 IPv4 地址。左侧是设备名，即使看起来像 IP 也可能不是当前地址。手动连接时只需一端点击「连接」。
-3. 检查设备名称和控制方向，在 60 秒内逐位核对双方显示的六位配对码。数字不一致或请求来源不明时拒绝。勾选「信任此设备并允许自动重连」后会在本机保存对方公钥，只有两端均授权才能自动重连。
-4. 每次建立连接后，先在两台电脑上分别验证 **Ctrl + Alt + Esc** 和 **Ctrl + Alt + Space**。Mac 上 Alt 为 Option。首次按下用于验证；两端都显示就绪后，再按切换键开始控制。组合键被系统占用时，在「控制设置」中换用备用键并重新验证。
-5. 按实际摆放拖动对方屏幕，或选择上、下、左、右。松开按键和鼠标按钮，向相邻边缘继续移动。默认停留时间为 100 毫秒。切换后可在目标电脑内拖动，跨设备拖拽不支持。
-6. 沿相邻边缘返回、按切换键或紧急退出键、操作被控端本地键鼠均可交还控制。点击「断开」可暂停自动重连，手动重新连接后恢复。「信任设备」中可以单独调整方向、停用自动重连或移除信任。关闭共享可停止广播与监听。
-
-开发版遇到网络抖动时，连续 1 秒未收到有效心跳会交还本机控制。原连接在 3 秒内恢复时，已完成的快捷键验证仍然有效，重新移到边缘或按切换键即可。满 3 秒仍无响应或连接已断开时，可信设备会按设置在后台重连，不会弹出窗口。新连接仍需双方验证快捷键。
-
-只支持主屏幕和单个控制会话。剪贴板、登录界面、安全桌面和权限提升不在本版范围内。控制期间的键鼠事件通过加密连接发送给目标电脑，目标应用会收到实际按键。设备名、平台、发现标识和版本会在局域网内广播。私钥使用系统钥匙串或凭据管理器保存，设置与信任记录位于应用配置目录的 `link.json`。应用不将逐键内容写入日志或配置。
-
-如果刷新后仍找不到设备，先试手动连接。附近设备通过 mDNS（UDP 5353）和同网段广播（UDP 47321）发现，备用广播需要两端都支持。手动连接只用 TCP 47321。如果手动连接也失败，请检查两端是否已开启共享、是否允许 DaTap 访问当前网络，以及路由器是否启用了访客网络隔离。
-
-[开发与验收方案](DaTap-0.2.0-局域网键鼠共享方案.md) · [双机复测步骤](TEST_RESULTS.md#link-020)
-
-## 制作自己的宠物
-
-### 通过向导制作
-
-1. 从托盘打开「创建宠物向导…」。
-2. 填写宠物 ID、显示名称和角色描述，选择画风及抠图底色。
-3. 复制提示词，在你使用的图片生成工具中生成 **3 列 × 2 行** 的精灵图，建议宽高比为 `16:9`。
-4. 将图片拖入向导，调整抠图强度、边缘柔化和去溢色，检查六个姿态的预览。
-5. 点击「保存并切换为当前宠物」。
-
-向导支持导入 PNG、JPG 和 WebP。切图和抠图在本地处理；图片生成需要自行在外部工具中完成。
-
-六个格子的顺序为：
-
-| 行 | 第 1 列 | 第 2 列 | 第 3 列 |
-| --- | --- | --- | --- |
-| 第 1 行 | 待机 | 敲左键区 | 敲右键区 |
-| 第 2 行 | 鼠标左摆 | 鼠标右摆 | 睡觉 |
-
-各格应保持角色位置、镜头、尺寸和桌面布局一致，只改变动作与表情，以减少姿态切换时的跳动。底色尽量避开角色本身的颜色。
-
-### 手动添加宠物包
-
-通过托盘「打开宠物文件夹」，为每个宠物建立独立目录：
-
-```text
-pets/
-└── my-pet/
-    ├── manifest.json
-    ├── desk_idle.png
-    ├── desk_tap_left.png
-    ├── desk_tap_right.png
-    ├── desk_mouse_left.png
-    ├── desk_mouse_right.png
-    └── desk_sleep.png
+```bash
+GOFLAGS=-buildvcs=false CGO_ENABLED=0 go tool mygo build -platform darwin/universal,windows/amd64
 ```
 
-桌面视角宠物包的 `manifest.json` 示例：
+产物位于 `build/darwin-universal/` 与 `build/windows-amd64/`。完整发布与 0.3.x 桥接升级流程见 [RELEASING.md](RELEASING.md)。
 
-```json
-{
-  "name": "我的桌面宠物",
-  "mode": "desk",
-  "desk": {
-    "body": "desk_idle.png",
-    "tapLeft": "desk_tap_left.png",
-    "tapRight": "desk_tap_right.png",
-    "mouseLeft": "desk_mouse_left.png",
-    "mouseRight": "desk_mouse_right.png",
-    "sleep": "desk_sleep.png"
-  },
-  "keyHoldMs": 110,
-  "idleToSleepSec": 60
-}
+## 目录结构
+
 ```
-
-- `keyHoldMs`：敲键姿态的保持时间，单位为毫秒。
-- `idleToSleepSec`：空闲多久后进入睡眠，单位为秒。
-- 宠物包图片支持 PNG 和 WebP，建议使用透明背景，尺寸与对齐方式保持一致。
-- 单张图片上限为 4 MB，加载的图片合计上限为 24 MB。
-- 文件名应直接引用当前宠物目录中的文件，不使用路径。宠物 ID 不要以 `.` 或 `__` 开头，建议使用 `my-pet` 这样的英文、数字和连字符组合。
-
-添加后，在托盘中选择「刷新宠物列表」，再通过「切换宠物」选择新角色。完整桌面视角示例见 [`public/pets/default/`](public/pets/default/)。
-
-## 技术与目录
-
-前端使用 TypeScript、原生 DOM 和 Vite；桌面端使用 Tauri 2、Rust 与系统 WebView。全局输入由 `openloaf-rdev` 监听，通过 Tauri 事件传递给前端，驱动宠物姿态切换。
-
-```text
 DaTap/
-├── index.html                 # 宠物窗口
-├── wizard.html                # 宠物制作向导
-├── src/
-│   ├── main.ts                # 宠物渲染、姿态切换与鼠标穿透
-│   ├── style.css              # 宠物窗口样式
-│   ├── wizard.ts              # 提示词、切图、抠图与保存
-│   └── wizard.css             # 向导样式
-├── public/pets/               # 内置宠物资源
-├── src-tauri/
-│   ├── src/lib.rs             # 输入监听、托盘、窗口与宠物包管理
-│   ├── capabilities/          # 桌面窗口权限配置
-│   ├── icons/                 # 应用与托盘图标
-│   ├── Cargo.toml             # Rust 依赖
-│   └── tauri.conf.json        # 应用与打包配置
-├── scripts/                   # 本地构建、验签、雨云 S3 发布与测试
-├── updates.html               # 关于与更新窗口
-├── RELEASING.md                # 密钥备份、跨平台构建与发布操作
-└── vite.config.ts             # 宠物、向导、更新窗口多页面构建
+├── main.go                     # 应用入口：单实例、迁移、窗口、托盘、更新
+├── mygo.json                   # MyGo 应用、macOS Info.plist 与 S3 v2 更新配置
+├── assets/                     # go:embed 图标与内置宠物（default / ggbond）
+├── internal/
+│   ├── app/                    # 托盘菜单、设置持久化、0.3.x 迁移与路径
+│   ├── pets/                   # manifest 校验、safe_join、扫描/加载/保存
+│   ├── input/                  # 宠物输入过滤与 40Hz 鼠标节流
+│   ├── platform/               # 纯 Go 键鼠监听/注入/权限（purego / x/sys）
+│   ├── ble/                    # BLE GATT 分片流、macOS 外设与 Windows 中心端
+│   ├── link/                   # 协议 v2、Noise XX、mDNS 发现、控制与会话管理
+│   ├── updates/                # 更新状态机与向导互斥保护
+│   └── ui/                     # petview / wizardview / linkview / updateview
+├── cmd/inputprobe/             # 平台输入与 BLE 命令行探针
+└── tools/
+    ├── keymapgen/              # USB HID ↔ macOS ↔ Windows 键码表生成器
+    └── bridge/                 # 0.3.x -> 1.0.0 旧 minisign 桥接签名工具
 ```
-
-原始设计参考见 [桌面宠物（Tauri 2）完整方案](<桌面宠物（Tauri 2）完整方案.md>)。该文档包含早期设计和示例代码，实际行为以当前源码为准。
-
-## 发布
-
-采用 Mac 本地构建与雨云 S3 发布，原 release Actions 已移除。macOS 提供 ARM / Intel 的 app.tar.gz 和 DMG，Windows 通过 cargo-xwin 构建 x64 NSIS。三平台完整且验签通过后才允许发布 stable/latest.json。
-
-```bash
-node scripts/build-release.mjs darwin-aarch64 --preflight
-node scripts/build-release.mjs windows-x86_64 --preflight
-node --test scripts/release.test.mjs
-```
-
-完整构建、发布 dry-run、凭证注入及 **updater 私钥备份** 步骤见 [RELEASING.md](RELEASING.md)。本地私钥在被忽略的 `.private/updater.key`，请离线加密备份，切勿提交。updater 独立签名不等同于 Apple 代码签名或公证；本项目当前没有 Apple 开发证书。实际验证和未完成项见 [TEST_RESULTS.md](TEST_RESULTS.md)。

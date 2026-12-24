@@ -1,6 +1,0 @@
-{
-  "identifier": "link",
-  "description": "Device pairing and local keyboard sharing preferences",
-  "windows": ["link"],
-  "permissions": ["allow-link-status", "allow-link-action", "allow-open-input-settings"]
-}
