@@ -243,6 +243,8 @@ type View struct {
 	Config          Config
 	LocalID         string
 	Radio           string
+	BLEScanning     bool
+	BLEAdvertising  bool
 	LocalIPs        []string
 	Nearby          []Peer
 	Peer            *Peer

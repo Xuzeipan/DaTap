@@ -391,3 +391,45 @@ func TestMutuallyTrustedReconnectSkipsConfirmation(t *testing.T) {
 		t.Fatalf("expected m2 side=Right after trusted reconnect layout sync, got %s", m2.View().Side)
 	}
 }
+
+func TestConfirmPairingWithoutValidIPSavesEmptyIP(t *testing.T) {
+	k, _ := RandomKey()
+	victim, err := NewManagerWithKey(t.TempDir(), k, &fakeInjector{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer victim.Shutdown()
+
+	ch, cleanup := connectRawPeer(t, victim)
+	defer cleanup()
+
+	go victim.ConfirmPairing(true)
+	msg, err := ch.Recv()
+	if err != nil || msg.Kind != MsgConfirm {
+		t.Fatalf("expected MsgConfirm, got msg=%+v err=%v", msg, err)
+	}
+
+	trusted := victim.View().Config.Trusted
+	if len(trusted) != 1 {
+		t.Fatalf("expected 1 trusted peer, got %d", len(trusted))
+	}
+	if trusted[0].IP != "" {
+		t.Fatalf("expected empty IP for non-IP/BLE peer, got %q", trusted[0].IP)
+	}
+}
+
+func TestSetRouteUpdatesConfigAndTransports(t *testing.T) {
+	k, _ := RandomKey()
+	m, err := NewManagerWithKey(t.TempDir(), k, &fakeInjector{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Shutdown()
+
+	for _, r := range []Route{RouteBluetooth, RouteAuto, RouteLan} {
+		m.SetRoute(r)
+		if got := m.View().Config.Route; got != r {
+			t.Fatalf("Route = %q, want %q", got, r)
+		}
+	}
+}

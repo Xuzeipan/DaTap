@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -299,6 +300,14 @@ func onDidUpdateState(mgr objc.ID) {
 	}
 }
 
+func startAdvertising(mgr objc.ID) {
+	adv := nsDict(
+		[]objc.ID{advKeyServiceUUIDs, advKeyLocalName},
+		[]objc.ID{nsArray(cbUUID(ServiceUUID)), nsString("DaTap")},
+	)
+	objc.Send[uintptr](mgr, selStartAdvertising, adv)
+}
+
 func onDidAddService(mgr objc.ID, nsErr objc.ID) {
 	p := activePeripheral.Load()
 	if p == nil {
@@ -308,11 +317,7 @@ func onDidAddService(mgr objc.ID, nsErr objc.ID) {
 		p.setState(StateError, "didAddService: "+nsErrorString(nsErr))
 		return
 	}
-	adv := nsDict(
-		[]objc.ID{advKeyServiceUUIDs, advKeyLocalName},
-		[]objc.ID{nsArray(cbUUID(ServiceUUID)), nsString("DaTap")},
-	)
-	objc.Send[uintptr](mgr, selStartAdvertising, adv)
+	startAdvertising(mgr)
 }
 
 func onDidStartAdvertising(nsErr objc.ID) {
@@ -349,7 +354,9 @@ func onDidSubscribe(mgr, central, ch objc.ID) {
 	p.readyCh = readyCh
 	txChar := p.txChar
 	onConn := p.onConnect
-	stream := NewStreamConn(
+	stopCh := p.stopCh
+	var stream *StreamConn
+	stream = NewStreamConn(
 		"ble-central",
 		mtu,
 		func(pkt []byte) error {
@@ -361,13 +368,25 @@ func onDidSubscribe(mgr, central, ch objc.ID) {
 				}
 				select {
 				case <-readyCh:
-				case <-p.stopCh:
+				case <-time.After(80 * time.Millisecond):
+				case <-stopCh:
 					return errors.New("peripheral stopped")
 				}
 			}
 			return errors.New("BLE notify backpressure timeout")
 		},
-		nil,
+		func() {
+			p.mu.Lock()
+			if p.stream == stream {
+				p.stream = nil
+				p.peer = 0
+			}
+			curMgr := p.manager
+			p.mu.Unlock()
+			if curMgr != 0 && objc.Send[int64](curMgr, selState) == cbManagerStatePoweredOn {
+				startAdvertising(curMgr)
+			}
+		},
 	)
 	p.stream = stream
 	p.mu.Unlock()
@@ -497,14 +516,21 @@ func (p *Peripheral) Start() error {
 		return err
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.manager != 0 {
+		mgr := p.manager
+		idle := p.stream == nil
+		p.mu.Unlock()
+		if idle && objc.Send[int64](mgr, selState) == cbManagerStatePoweredOn {
+			startAdvertising(mgr)
+		}
 		return nil
 	}
 	if !activePeripheral.CompareAndSwap(nil, p) {
+		p.mu.Unlock()
 		return errors.New("another BLE peripheral is already active")
 	}
 
+	p.stopCh = make(chan struct{})
 	p.state.Store(int32(StateStarting))
 	p.lastErr = ""
 	p.queue = dispatchQueueCreate("app.datap.gatt.v2", 0)
@@ -515,6 +541,7 @@ func (p *Peripheral) Start() error {
 		p.delegate,
 		p.queue,
 	)
+	p.mu.Unlock()
 	return nil
 }
 
@@ -523,10 +550,22 @@ func (p *Peripheral) Stop() {
 	p.mu.Lock()
 	mgr := p.manager
 	del := p.delegate
+	s := p.stream
+	stopCh := p.stopCh
 	p.manager = 0
 	p.delegate = 0
+	p.txChar = 0
+	p.peer = 0
+	p.stream = nil
+	p.stopCh = nil
 	p.mu.Unlock()
 
+	if stopCh != nil {
+		close(stopCh)
+	}
+	if s != nil {
+		_ = s.Close()
+	}
 	if mgr != 0 {
 		objc.Send[uintptr](mgr, selSetDelegate, objc.ID(0))
 		if objc.Send[int64](mgr, selState) == cbManagerStatePoweredOn {

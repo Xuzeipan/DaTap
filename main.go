@@ -11,7 +11,6 @@ import (
 
 	"github.com/Xuzeipan/DaTap/assets"
 	"github.com/Xuzeipan/DaTap/internal/app"
-	"github.com/Xuzeipan/DaTap/internal/ble"
 	"github.com/Xuzeipan/DaTap/internal/input"
 	"github.com/Xuzeipan/DaTap/internal/link"
 	"github.com/Xuzeipan/DaTap/internal/pets"
@@ -72,9 +71,7 @@ func main() {
 		petWin      *mygo.Window
 		trayCtrl    *app.TrayController
 		hook        *platform.Hook
-		blePeriph   *ble.Peripheral
 		visible     atomic.Bool
-		bleActive   atomic.Bool
 		moveTimer   *time.Timer
 		curW, curH  = winW, winH
 		wizardMu    sync.Mutex
@@ -237,21 +234,6 @@ func main() {
 		linkWin = w
 		linkMu.Unlock()
 	}
-
-	blePeriph = ble.NewPeripheral(func(st ble.PeripheralState, errMsg string) {
-		bleActive.Store(st == ble.StateAdvertising || st == ble.StateStarting || st == ble.StateAddingService)
-		if errMsg != "" {
-			log.Printf("[ble] state=%s err=%s", st, errMsg)
-		} else {
-			log.Printf("[ble] state=%s", st)
-		}
-	})
-	blePeriph.OnConnect(func(conn *ble.StreamConn) {
-		if linkMgr != nil {
-			log.Println("[ble] central subscribed; attaching Noise XX BLE v2 session")
-			linkMgr.AttachConn(conn, false, link.PrologueBLE)
-		}
-	})
 
 	mygo.App.OnSecondInstance(func([]string, string) {
 		if petWin != nil {
@@ -442,17 +424,14 @@ func main() {
 			},
 			IsAutostart: func() bool { return mygo.App.OpenAtLogin() },
 			ToggleBLE: func() (bool, error) {
-				if bleActive.Load() {
-					blePeriph.Stop()
+				if linkMgr == nil {
 					return false, nil
 				}
-				if err := blePeriph.Start(); err != nil {
-					return false, err
-				}
-				bleActive.Store(true)
-				return true, nil
+				return linkMgr.ToggleBLEAdvertising()
 			},
-			BLEActive:      func() bool { return bleActive.Load() },
+			BLEActive: func() bool {
+				return linkMgr != nil && linkMgr.BLEAdvertising()
+			},
 			HasInputPerm:   platform.HasInputPermission,
 			OpenInputPrefs: func() { _ = platform.OpenInputSettings() },
 			HookStats: func() string {
@@ -493,9 +472,6 @@ func main() {
 		petState.Close()
 		if linkMgr != nil {
 			linkMgr.Shutdown()
-		}
-		if blePeriph != nil {
-			blePeriph.Stop()
 		}
 		if hook != nil {
 			hook.Close()

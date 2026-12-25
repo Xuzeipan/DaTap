@@ -3,6 +3,7 @@ package linkview
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -118,13 +119,26 @@ func (st *State) renderHeader() {
 			ui.Button("自动（局域网/蓝牙）").OnClick(func() { st.mgr.SetRoute(link.RouteAuto) })
 			ui.Button("仅局域网").OnClick(func() { st.mgr.SetRoute(link.RouteLan) })
 			ui.Button("仅蓝牙").OnClick(func() { st.mgr.SetRoute(link.RouteBluetooth) })
-			ui.Button("扫描蓝牙设备").OnClick(func() { st.mgr.ConnectBLE() })
+			if runtime.GOOS == "darwin" {
+				ui.Button("刷新蓝牙广播").OnClick(func() { st.mgr.ConnectBLE() })
+			} else {
+				ui.Button(func() string {
+					if st.view.Get().BLEScanning {
+						return "取消蓝牙扫描"
+					}
+					return "扫描蓝牙设备"
+				}).OnClick(func() { st.mgr.ConnectBLE() })
+			}
 			ui.Text(func() string {
 				v := st.view.Get()
-				if v.Phase == "connected" {
-					return fmt.Sprintf("当前：%s · RTT %d ms", v.Config.Route, v.RTTMs)
+				suffix := ""
+				if v.Radio != "" {
+					suffix = " · " + v.Radio
 				}
-				return fmt.Sprintf("当前：%s", v.Config.Route)
+				if v.Phase == "connected" {
+					return fmt.Sprintf("当前：%s%s · RTT %d ms", v.Config.Route, suffix, v.RTTMs)
+				}
+				return fmt.Sprintf("当前：%s%s", v.Config.Route, suffix)
 			}).Style(mutedText)
 		})
 
@@ -188,21 +202,31 @@ func (st *State) renderDevicesCard() {
 			})
 		})
 
-		ui.Text(func() string {
-			v := st.view.Get()
-			if len(v.Nearby) == 0 {
-				return "暂未发现同网段 v2 设备（支持 mDNS 与 UDP 47321 广播发现）。"
-			}
-			var parts []string
-			for _, p := range v.Nearby {
-				tag := "v2"
-				if !p.Compatible {
-					tag = "版本不兼容"
-				}
-				parts = append(parts, fmt.Sprintf("%s (%s · %s · %s)", p.Name, p.OS, p.IP, tag))
-			}
-			return "发现设备：" + strings.Join(parts, " | ")
-		}).Style(mutedText)
+		ui.Show(func() bool { return len(st.view.Get().Nearby) == 0 }, func() {
+			ui.Text("暂未发现同网段 v2 设备（支持 mDNS 与 UDP 47321 广播发现）。").Style(mutedText)
+		})
+
+		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			ui.For(
+				func() []link.Peer { return st.view.Get().Nearby },
+				func(p link.Peer) string { return p.ID },
+				func(p link.Peer) {
+					peer := p
+					tag := "v2"
+					if !peer.Compatible {
+						tag = "版本不兼容"
+					}
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Text(fmt.Sprintf("%s (%s · %s · %s)", peer.Name, peer.OS, peer.IP, tag)).Style(mutedText)
+						if peer.Compatible && peer.IP.IsValid() {
+							ui.Button("连接").OnClick(func() {
+								st.mgr.ConnectAddr(fmt.Sprintf("%s:%d", peer.IP, link.Port))
+							})
+						}
+					})
+				},
+			)
+		})
 
 		ui.Text(func() string {
 			v := st.view.Get()
@@ -211,7 +235,11 @@ func (st *State) renderDevicesCard() {
 			}
 			var names []string
 			for _, t := range v.Config.Trusted {
-				names = append(names, fmt.Sprintf("%s (%s)", t.Name, t.IP))
+				if t.IP == "" || t.IP == "invalid IP" {
+					names = append(names, fmt.Sprintf("%s (蓝牙/已配对)", t.Name))
+				} else {
+					names = append(names, fmt.Sprintf("%s (%s)", t.Name, t.IP))
+				}
 			}
 			return "已信任设备：" + strings.Join(names, "、")
 		}).Style(mutedText)

@@ -2,6 +2,7 @@ package link
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -12,30 +13,34 @@ import (
 	"github.com/Xuzeipan/DaTap/internal/ble"
 )
 
-// Manager orchestrates LAN discovery, TCP Noise XX sessions, pairing,
+// Manager orchestrates LAN discovery, TCP/BLE Noise XX sessions, pairing,
 // heartbeat/RTT monitoring, and control handoff.
 type Manager struct {
-	dataDir string
-	priv    Key
-	pub     Key
-	localID string
-	ctrl    *Controller
+	dataDir    string
+	priv       Key
+	pub        Key
+	localID    string
+	ctrl       *Controller
+	allowOSBLE bool
 
-	mu        sync.Mutex
-	cfg       Config
-	view      View
-	disc      *Discovery
-	listener  net.Listener
-	chanMu    sync.Mutex
-	ch        *Channel
-	sessStop  context.CancelFunc
-	epoch     uint64
-	seq       uint64
-	pingSent  map[uint64]time.Time
-	listeners map[int]func(View)
-	nextSub   int
-	rootCtx   context.Context
-	rootStop  context.CancelFunc
+	mu            sync.Mutex
+	cfg           Config
+	view          View
+	disc          *Discovery
+	listener      net.Listener
+	listenPort    int
+	blePeriph     *ble.Peripheral
+	bleScanCancel context.CancelFunc
+	chanMu        sync.Mutex
+	ch            *Channel
+	sessStop      context.CancelFunc
+	epoch         uint64
+	seq           uint64
+	pingSent      map[uint64]time.Time
+	listeners     map[int]func(View)
+	nextSub       int
+	rootCtx       context.Context
+	rootStop      context.CancelFunc
 }
 
 // NewManager initializes a Link Manager with the given dataDir and optional
@@ -45,11 +50,16 @@ func NewManager(dataDir string, inj Injector) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewManagerWithKey(dataDir, priv, inj)
+	return newManager(dataDir, priv, inj, true)
 }
 
-// NewManagerWithKey initializes a Link Manager with an explicit X25519 private key.
+// NewManagerWithKey initializes a Link Manager with an explicit X25519 private key
+// (disables automatic OS BLE advertising so unit tests remain hermetic).
 func NewManagerWithKey(dataDir string, priv Key, inj Injector) (*Manager, error) {
+	return newManager(dataDir, priv, inj, false)
+}
+
+func newManager(dataDir string, priv Key, inj Injector, allowOSBLE bool) (*Manager, error) {
 	pub, err := PublicKey(priv)
 	if err != nil {
 		return nil, err
@@ -58,16 +68,18 @@ func NewManagerWithKey(dataDir string, priv Key, inj Injector) (*Manager, error)
 	ctx, cancel := context.WithCancel(context.Background())
 
 	m := &Manager{
-		dataDir:   dataDir,
-		priv:      priv,
-		pub:       pub,
-		localID:   DeviceID(pub),
-		ctrl:      NewController(inj, cfg.Options),
-		cfg:       cfg,
-		pingSent:  make(map[uint64]time.Time),
-		listeners: make(map[int]func(View)),
-		rootCtx:   ctx,
-		rootStop:  cancel,
+		dataDir:    dataDir,
+		priv:       priv,
+		pub:        pub,
+		localID:    DeviceID(pub),
+		ctrl:       NewController(inj, cfg.Options),
+		allowOSBLE: allowOSBLE,
+		cfg:        cfg,
+		listenPort: Port,
+		pingSent:   make(map[uint64]time.Time),
+		listeners:  make(map[int]func(View)),
+		rootCtx:    ctx,
+		rootStop:   cancel,
 	}
 	m.view = View{
 		Config:    cfg,
@@ -78,10 +90,45 @@ func NewManagerWithKey(dataDir string, priv Key, inj Injector) (*Manager, error)
 		Side:      SideRight,
 		LocalMode: cfg.Options.Mode,
 	}
+	m.blePeriph = ble.NewPeripheral(func(st ble.PeripheralState, errMsg string) {
+		m.mu.Lock()
+		m.view.Radio = bleRadioText(st)
+		m.view.BLEAdvertising = st == ble.StateAdvertising || st == ble.StateStarting || st == ble.StateAddingService
+		if errMsg != "" {
+			m.view.Error = "蓝牙广播异常：" + errMsg
+		} else if st == ble.StateAdvertising {
+			m.view.Error = ""
+		}
+		if m.view.Phase == "idle" && m.cfg.Enabled {
+			m.view.Status = m.idleStatusLocked()
+		}
+		m.notifyLocked()
+		m.mu.Unlock()
+	})
+	m.blePeriph.OnConnect(func(conn *ble.StreamConn) {
+		m.AttachConn(conn, false, PrologueBLE)
+	})
 	if cfg.Enabled {
-		m.startLocked(Port)
+		m.syncTransports()
 	}
 	return m, nil
+}
+
+func bleRadioText(st ble.PeripheralState) string {
+	switch st {
+	case ble.StateAdvertising:
+		return "蓝牙广播中"
+	case ble.StateStarting, ble.StateAddingService:
+		return "蓝牙启动中…"
+	case ble.StatePoweredOff:
+		return "系统蓝牙已关闭"
+	case ble.StateUnauthorized:
+		return "未授予蓝牙权限"
+	case ble.StateError:
+		return "蓝牙异常"
+	default:
+		return ""
+	}
 }
 
 // Subscribe registers a callback invoked with a View snapshot on every state change.
@@ -129,17 +176,14 @@ func (m *Manager) ListenAddr() string {
 	return m.listener.Addr().String()
 }
 
-// SetEnabled enables or disables LAN link discovery and listening.
+// SetEnabled enables or disables link discovery, listening, and BLE advertising.
 func (m *Manager) SetEnabled(on bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.cfg.Enabled = on
 	_ = SaveConfig(m.dataDir, m.cfg)
 	m.view.Config = m.cfg
-	if on {
-		m.startLocked(Port)
-	} else {
-		m.stopNetworkLocked()
+	if !on {
+		m.closeSessionLocked()
 		m.view.Phase = "off"
 		m.view.Status = "键鼠共享已关闭"
 		m.view.Error = ""
@@ -147,24 +191,48 @@ func (m *Manager) SetEnabled(on bool) {
 		m.view.Code = ""
 		m.view.Role = ""
 	}
-	m.notifyLocked()
+	m.mu.Unlock()
+	m.syncTransports()
 }
 
 // StartOnPort starts the TCP listener on a specific port (0 for ephemeral in tests).
 func (m *Manager) StartOnPort(port int) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.listenPort = port
 	m.cfg.Enabled = true
 	m.view.Config = m.cfg
-	return m.startLocked(port)
+	err := m.startLANLocked(port)
+	if err == nil && m.view.Phase == "off" {
+		m.view.Phase = "idle"
+		m.view.Status = m.idleStatusLocked()
+	}
+	m.notifyLocked()
+	m.mu.Unlock()
+	return err
 }
 
-func (m *Manager) startLocked(port int) error {
+func (m *Manager) idleStatusLocked() string {
+	switch m.cfg.Route {
+	case RouteLan:
+		return "等待连接（仅局域网 v2）"
+	case RouteBluetooth:
+		if runtime.GOOS == "darwin" {
+			return "蓝牙广播中，请在 Windows 点击「扫描蓝牙设备」"
+		}
+		return "等待蓝牙连接（点击「扫描蓝牙设备」连接 Mac）"
+	default:
+		if runtime.GOOS == "darwin" {
+			return "等待连接（局域网 + 蓝牙广播 v2）"
+		}
+		return "等待连接（局域网 / 蓝牙 v2）"
+	}
+}
+
+func (m *Manager) startLANLocked(port int) error {
 	if m.listener == nil {
 		ln, err := net.Listen("tcp4", fmt.Sprintf(":%d", port))
 		if err != nil {
 			m.view.Error = fmt.Sprintf("TCP %d 监听失败：%v", port, err)
-			m.notifyLocked()
 			return err
 		}
 		m.listener = ln
@@ -179,17 +247,11 @@ func (m *Manager) startLocked(port int) error {
 			m.mu.Unlock()
 		})
 	}
-	if m.view.Phase == "off" {
-		m.view.Phase = "idle"
-		m.view.Status = "等待连接（局域网 v2）"
-		m.view.Error = ""
-	}
 	m.view.LocalIPs = localIPStrings()
 	return nil
 }
 
-func (m *Manager) stopNetworkLocked() {
-	m.closeSessionLocked()
+func (m *Manager) stopLANLocked() {
 	if m.disc != nil {
 		m.disc.Close()
 		m.disc = nil
@@ -198,16 +260,107 @@ func (m *Manager) stopNetworkLocked() {
 		_ = m.listener.Close()
 		m.listener = nil
 	}
+	m.view.Nearby = nil
+}
+
+// syncTransports reconciles LAN listener/discovery and OS BLE peripheral/scan
+// state against m.cfg.Enabled and m.cfg.Route. Calls blePeriph.Start/Stop
+// strictly outside m.mu to avoid deadlocking with the synchronous onChange callback.
+func (m *Manager) syncTransports() {
+	var (
+		bleStart   bool
+		bleStop    bool
+		cancelScan context.CancelFunc
+	)
+
+	m.mu.Lock()
+	wantLAN := m.cfg.Enabled && (m.cfg.Route == RouteLan || m.cfg.Route == RouteAuto)
+	wantBLE := m.cfg.Enabled && (m.cfg.Route == RouteBluetooth || m.cfg.Route == RouteAuto)
+
+	if wantLAN {
+		_ = m.startLANLocked(m.listenPort)
+	} else {
+		m.stopLANLocked()
+	}
+
+	if wantBLE {
+		if runtime.GOOS == "darwin" && m.allowOSBLE {
+			bleStart = true
+		}
+	} else {
+		if runtime.GOOS == "darwin" && m.allowOSBLE {
+			bleStop = true
+		}
+		if m.bleScanCancel != nil {
+			cancelScan = m.bleScanCancel
+			m.bleScanCancel = nil
+			m.view.BLEScanning = false
+		}
+	}
+
+	if !m.cfg.Enabled {
+		m.view.Phase = "off"
+		m.view.Status = "键鼠共享已关闭"
+	} else if m.view.Phase == "off" || m.view.Phase == "idle" {
+		m.view.Phase = "idle"
+		m.view.Status = m.idleStatusLocked()
+	}
+	m.view.LocalIPs = localIPStrings()
+	m.notifyLocked()
+	m.mu.Unlock()
+
+	if cancelScan != nil {
+		cancelScan()
+	}
+	if bleStop && m.blePeriph != nil {
+		m.blePeriph.Stop()
+	}
+	if bleStart && m.blePeriph != nil {
+		if err := m.blePeriph.Start(); err != nil {
+			m.mu.Lock()
+			m.view.Error = "蓝牙广播启动失败：" + err.Error()
+			m.notifyLocked()
+			m.mu.Unlock()
+		}
+	}
+}
+
+func (m *Manager) stopNetworkLocked() {
+	m.closeSessionLocked()
+	m.stopLANLocked()
 }
 
 // SetRoute changes the transport preference (Lan / Auto / Bluetooth).
 func (m *Manager) SetRoute(r Route) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.cfg.Route = r
 	_ = SaveConfig(m.dataDir, m.cfg)
 	m.view.Config = m.cfg
-	m.notifyLocked()
+	m.view.Error = ""
+	m.mu.Unlock()
+	m.syncTransports()
+}
+
+// BLEAdvertising reports whether macOS BLE peripheral advertising is active.
+func (m *Manager) BLEAdvertising() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.view.BLEAdvertising
+}
+
+// ToggleBLEAdvertising toggles macOS BLE peripheral advertising (used by the tray menu).
+func (m *Manager) ToggleBLEAdvertising() (bool, error) {
+	if runtime.GOOS != "darwin" {
+		return false, errors.New("仅 macOS 支持蓝牙外设广播")
+	}
+	if m.BLEAdvertising() {
+		m.blePeriph.Stop()
+		return false, nil
+	}
+	if err := m.blePeriph.Start(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // SetLayout sets which screen edge the peer sits on and syncs the flipped side to the peer.
@@ -244,32 +397,108 @@ func (m *Manager) SetOptions(opts Options) {
 	_ = m.sendMsg(&Msg{Kind: MsgSettings, Mode: opts.Mode, Auto: true})
 }
 
-// ConnectBLE scans for a macOS DaTap v2 BLE peripheral (on Windows) and
-// starts a Noise XX BLE v2 session.
+// ConnectBLE refreshes macOS BLE advertising (on darwin) or toggles a Windows
+// BLE scan/dial for a macOS DaTap v2 peripheral (on windows).
 func (m *Manager) ConnectBLE() {
-	go func() {
+	if runtime.GOOS == "darwin" {
 		m.mu.Lock()
-		m.closeSessionLocked()
-		m.view.Phase = "connecting"
-		m.view.Status = "正在扫描 DaTap v2 蓝牙设备…"
+		if !m.cfg.Enabled {
+			m.cfg.Enabled = true
+		}
+		if m.cfg.Route == RouteLan {
+			m.cfg.Route = RouteAuto
+		}
+		_ = SaveConfig(m.dataDir, m.cfg)
+		m.view.Config = m.cfg
+		m.view.Error = ""
+		if m.view.Phase == "off" {
+			m.view.Phase = "idle"
+		}
+		m.view.Status = "蓝牙广播已刷新，请在 Windows 端点击「扫描蓝牙设备」"
+		m.notifyLocked()
+		allow := m.allowOSBLE
+		m.mu.Unlock()
+
+		if allow && m.blePeriph != nil {
+			m.blePeriph.Stop()
+			if err := m.blePeriph.Start(); err != nil {
+				m.mu.Lock()
+				m.view.Error = "蓝牙广播启动失败：" + err.Error()
+				m.notifyLocked()
+				m.mu.Unlock()
+			}
+		}
+		m.syncTransports()
+		return
+	}
+
+	if runtime.GOOS != "windows" {
+		m.mu.Lock()
+		m.view.Error = "当前系统不支持蓝牙中心端扫描"
+		m.notifyLocked()
+		m.mu.Unlock()
+		return
+	}
+
+	m.mu.Lock()
+	if m.bleScanCancel != nil {
+		cancel := m.bleScanCancel
+		m.bleScanCancel = nil
+		m.view.BLEScanning = false
+		if m.view.Phase == "connecting" {
+			m.view.Phase = "idle"
+			m.view.Status = m.idleStatusLocked()
+		}
 		m.view.Error = ""
 		m.notifyLocked()
 		m.mu.Unlock()
+		cancel()
+		return
+	}
+	if !m.cfg.Enabled {
+		m.cfg.Enabled = true
+	}
+	if m.cfg.Route == RouteLan {
+		m.cfg.Route = RouteAuto
+	}
+	_ = SaveConfig(m.dataDir, m.cfg)
+	m.view.Config = m.cfg
+	m.closeSessionLocked()
 
-		dialCtx, cancel := context.WithTimeout(m.rootCtx, 15*time.Second)
+	dialCtx, cancel := context.WithTimeout(m.rootCtx, 15*time.Second)
+	m.bleScanCancel = cancel
+	m.view.BLEScanning = true
+	m.view.Phase = "connecting"
+	m.view.Status = "正在扫描 Mac 蓝牙广播 (15s)…"
+	m.view.Error = ""
+	m.notifyLocked()
+	m.mu.Unlock()
+
+	m.syncTransports()
+
+	go func() {
 		defer cancel()
-
 		central := ble.NewCentral()
 		conn, err := central.Dial(dialCtx)
+
+		m.mu.Lock()
+		m.bleScanCancel = nil
+		m.view.BLEScanning = false
 		if err != nil {
-			m.mu.Lock()
-			m.view.Phase = "idle"
-			m.view.Status = "等待连接（局域网 / 蓝牙 v2）"
-			m.view.Error = fmt.Sprintf("蓝牙连接失败：%v", err)
+			if m.view.Phase == "connecting" {
+				m.view.Phase = "idle"
+				m.view.Status = m.idleStatusLocked()
+			}
+			if !errors.Is(err, context.Canceled) && dialCtx.Err() != context.Canceled {
+				m.view.Error = fmt.Sprintf("蓝牙连接失败：%v", err)
+			}
 			m.notifyLocked()
 			m.mu.Unlock()
 			return
 		}
+		m.notifyLocked()
+		m.mu.Unlock()
+
 		m.runSession(conn, true, PrologueBLE)
 	}()
 }
@@ -314,6 +543,10 @@ func (m *Manager) ConfirmPairing(trust bool) {
 			peerKey = m.ch.Peer
 		}
 		m.chanMu.Unlock()
+		ipStr := ""
+		if m.view.Peer.IP.IsValid() {
+			ipStr = m.view.Peer.IP.String()
+		}
 		m.upsertTrustLocked(Trust{
 			Public: peerKey,
 			ID:     m.view.Peer.ID,
@@ -322,7 +555,7 @@ func (m *Manager) ConfirmPairing(trust bool) {
 			Auto:   true,
 			Mode:   m.cfg.Options.Mode,
 			Side:   m.view.Side,
-			IP:     m.view.Peer.IP.String(),
+			IP:     ipStr,
 		})
 	}
 	m.notifyLocked()
@@ -391,12 +624,22 @@ func (m *Manager) Disconnect() {
 	m.mu.Unlock()
 }
 
-// Shutdown cleanly stops discovery, listener, active session, and releases any remote keys.
+// Shutdown cleanly stops discovery, listener, BLE peripheral/scan, active session,
+// and releases any remote keys.
 func (m *Manager) Shutdown() {
 	m.rootStop()
 	m.mu.Lock()
+	cancelScan := m.bleScanCancel
+	m.bleScanCancel = nil
 	m.stopNetworkLocked()
 	m.mu.Unlock()
+
+	if cancelScan != nil {
+		cancelScan()
+	}
+	if m.blePeriph != nil {
+		m.blePeriph.Stop()
+	}
 }
 
 // AttachConn runs a Noise XX + pairing/control session over any net.Conn
