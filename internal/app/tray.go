@@ -55,9 +55,13 @@ func (c *TrayController) Refresh() {
 
 // NewTray creates the menu-bar / system-tray icon and menu.
 func NewTray(actions TrayActions) (*TrayController, error) {
-	icon, err := assets.FS.ReadFile("tray.png")
+	iconDark, err := assets.FS.ReadFile("tray.png")
 	if err != nil {
 		return nil, fmt.Errorf("read tray icon: %w", err)
+	}
+	iconLight, err := assets.FS.ReadFile("tray-white.png")
+	if err != nil {
+		iconLight = iconDark
 	}
 
 	ctrl := &TrayController{}
@@ -337,14 +341,26 @@ func NewTray(actions TrayActions) (*TrayController, error) {
 	}
 
 	ctrl.buildMenu = buildMenu
+	isMac := runtime.GOOS == "darwin"
 	tray, err := mygo.NewTray(mygo.TrayOptions{
-		Icon:           icon,
-		IconIsTemplate: true,
+		Icon:           iconDark,
+		IconIsTemplate: isMac,
 		ToolTip:        "DaTap",
 		Menu:           buildMenu(),
 	})
 	if err != nil {
 		return nil, err
+	}
+	if !isMac {
+		applyWinIcon := func() {
+			if tray.Dark() {
+				_ = tray.SetIcon(iconLight, false)
+			} else {
+				_ = tray.SetIcon(iconDark, false)
+			}
+		}
+		applyWinIcon()
+		tray.OnAppearanceChange(applyWinIcon)
 	}
 	ctrl.tray = tray
 	return ctrl, nil
