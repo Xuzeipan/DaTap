@@ -2,7 +2,7 @@
   "name": "DaTap",
   "slug": "datap",
   "identifier": "com.datap.app",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "out": "build",
   "icon": "assets/icon.png",
   "macos": {
