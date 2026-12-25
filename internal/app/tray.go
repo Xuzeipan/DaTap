@@ -22,6 +22,7 @@ type TrayActions struct {
 	CustomPets      func() []string
 	SelectSize      func(pct int)
 	CurrentSizePct  func() int
+	ResetPosition   func()
 	OpenWizard      func()
 	OpenUpdates     func()
 	OpenLink        func()
@@ -229,6 +230,15 @@ func NewTray(actions TrayActions) (*TrayController, error) {
 				ID:      "size-submenu",
 				Label:   "宠物大小",
 				Submenu: sizeItems,
+			},
+			{
+				ID:    "reset-position",
+				Label: "重置宠物位置",
+				Click: func(*mygo.MenuItem, *mygo.Window) {
+					if actions.ResetPosition != nil {
+						actions.ResetPosition()
+					}
+				},
 			},
 			{
 				ID:      "pet-submenu",

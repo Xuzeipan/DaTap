@@ -284,8 +284,16 @@ func main() {
 			Height:          winH,
 			Content:         ui.View(petState.View),
 		}
-		if settings.PosX != nil && settings.PosY != nil {
-			opts.Position = &mygo.Point{X: *settings.PosX, Y: *settings.PosY}
+		displays := mygo.Screen.Displays()
+		posX, posY, adjusted := app.ResolvePetPosition(settings.PosX, settings.PosY, winW, winH, displays)
+		opts.Position = &mygo.Point{X: posX, Y: posY}
+		if adjusted {
+			settingsMu.Lock()
+			px, py := posX, posY
+			settings.PosX = &px
+			settings.PosY = &py
+			settingsMu.Unlock()
+			saveSettings()
 		}
 
 		petWin = mygo.NewWindow(opts)
@@ -383,6 +391,20 @@ func main() {
 				settingsMu.Lock()
 				defer settingsMu.Unlock()
 				return settings.SizePct
+			},
+			ResetPosition: func() {
+				dx, dy := app.DefaultPetPosition(curW, curH, mygo.Screen.Displays())
+				if petWin != nil {
+					petWin.SetPosition(dx, dy)
+					petWin.Show()
+					visible.Store(true)
+				}
+				settingsMu.Lock()
+				px, py := dx, dy
+				settings.PosX = &px
+				settings.PosY = &py
+				settingsMu.Unlock()
+				saveSettings()
 			},
 			OpenWizard:  openWizard,
 			OpenUpdates: openUpdates,
